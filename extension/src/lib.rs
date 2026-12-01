@@ -40,6 +40,7 @@ mod init180;
 mod init190;
 mod init200;
 mod init210;
+mod init220;
 pub mod quota;
 pub mod meta;
 pub mod plan;
@@ -706,6 +707,7 @@ pub extern "C-unwind" fn _PG_init() {
 
     // Registered unconditionally rather than only when `storage_engine=segment`: shared
     crate::storage::segment::init_shmem();
+    crate::storage::fence::init_shmem();
     {
         use crate::replication::{LAG_AT_MS, LAG_RECORDS};
         use crate::server::{BOOT_ID, EPOCHS_RAISED};
@@ -943,6 +945,7 @@ pub(crate) fn ensure_tables_exist() {
     init190::init_190();
     init200::init_200();
     init210::init_210();
+    init220::init_220();
 }
 
 pgrx::extension_sql!(

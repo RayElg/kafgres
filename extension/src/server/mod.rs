@@ -437,6 +437,8 @@ pub fn run(cfg: ClusterConfig, bind_host: &str, port: u16, tick: Duration) {
         checkpoint_producer_windows(&mut srv);
         expire_consumer_group_members(&srv);
         expire_share_group_state(&srv);
+        expire_stale_transactions_tick(&srv);
+        retry_fenced(&srv);
         expire_quota_windows(&mut srv);
         refresh_quotas(&mut srv);
         enforce_retention(&mut srv);
@@ -1392,6 +1394,11 @@ fn exclusive_holders() -> String {
 /// The timeline is the high half: a diverged primary restarting on its old timeline never
 /// reaches the epochs a promotion takes.
 fn raise_leader_epochs() -> bool {
+    // Once committed, a retry only reconciles: raising again would spend another epoch.
+    static RAISED: AtomicBool = AtomicBool::new(false);
+    if RAISED.load(Ordering::Relaxed) {
+        return reconcile_recovered_tails();
+    }
     let result = BackgroundWorker::transaction(|| {
         crate::dbtx::guarded(|| {
             // Once per process: a retried raise must not spend another number.
@@ -1455,18 +1462,161 @@ fn raise_leader_epochs() -> bool {
             // Published once committed: a raise that rolls back never exposes its number.
             BOOT_ID.get().store(boot, Ordering::Release);
             log!("kafgres: leader epoch {epoch} already current for every partition");
-            EPOCHS_RAISED.get().store(true, Ordering::Release);
-            true
         }
         Ok((epoch, n, boot)) => {
             BOOT_ID.get().store(boot, Ordering::Release);
             log!("kafgres: took a new leader epoch (up to {epoch}) for {n} partition(s)");
+        }
+        Err(e) => {
+            log!("kafgres: could not raise leader epochs, not serving yet: {e}");
+            return false;
+        }
+    }
+    RAISED.store(true, Ordering::Relaxed);
+    reconcile_recovered_tails()
+}
+
+/// Bring transaction and share-group state in line with the recovered log ends. After the
+/// raise has committed, since it appends markers: a rolled-back raise would leave them stamped
+/// with an epoch whose recorded start is past them. Appends from SQL and CDC wait on it.
+///
+/// Each partition in its own subtransaction: one that fails is fenced, so its reads and
+/// appends fail, rather than keep the whole node from serving. `retry_fenced` tries again.
+fn reconcile_recovered_tails() -> bool {
+    use crate::storage::fence;
+    let result = BackgroundWorker::transaction(|| {
+        crate::dbtx::guarded(|| {
+            let mut store = crate::storage::open();
+            let mut reconciled = Vec::new();
+            for (topic_id, partition) in crate::meta::all_partitions()? {
+                match reconcile_partition(&mut *store, topic_id, partition) {
+                    Ok(()) => reconciled.push((topic_id, partition)),
+                    Err(e) if fence::fence(topic_id, partition) => log!(
+                        "kafgres: could not reconcile topic {topic_id} partition {partition} \
+                         with the recovered log, so it is not served until a retry succeeds: {e}"
+                    ),
+                    Err(e) => {
+                        return Err(HandlerError::Internal(format!(
+                            "more than {} partitions could not be reconciled; topic {topic_id} \
+                             partition {partition}: {e}",
+                            fence::MAX_FENCED
+                        )));
+                    }
+                }
+            }
+            // Not fatal: a leftover directory costs disk, not correctness, as ids are never reused.
+            if let Err(e) = crate::storage::LogStore::sweep_orphans(&mut *store) {
+                log!("kafgres: could not remove files of dropped partitions: {e}");
+            }
+            Ok(reconciled)
+        })
+    });
+    match result {
+        Ok(reconciled) => {
+            // After the commit: a partition is served only once its repair is durable.
+            for (topic_id, partition) in reconciled {
+                fence::lift(topic_id, partition);
+            }
             EPOCHS_RAISED.get().store(true, Ordering::Release);
             true
         }
         Err(e) => {
-            log!("kafgres: could not raise leader epochs, not serving yet: {e}");
+            log!("kafgres: could not reconcile transactions with the recovered log, not serving yet: {e}");
             false
+        }
+    }
+}
+
+/// Reconcile one partition in a subtransaction, with its fence lifted for the purpose. Its
+/// markers are re-appended last, after everything that can fail but the abort-index update,
+/// so a rollback rarely leaves one behind; a retry re-appends and records it.
+fn reconcile_partition(
+    store: &mut dyn crate::storage::LogStore,
+    topic_id: u32,
+    partition: i32,
+) -> Result<(), HandlerError> {
+    crate::dbtx::atomically(
+        || {
+            crate::storage::fence::reconciling(|| {
+                let end = crate::storage::LogStore::high_watermark(&*store, topic_id, partition)
+                    .map_err(|e| HandlerError::Internal(e.to_string()))?;
+                // A share group's position past the recovered end would skip what refills it.
+                pgrx::Spi::run_with_args(
+                    "UPDATE kafgres_share_offsets
+                        SET start_offset = $3
+                      WHERE topic_id = $1::oid AND partition = $2 AND start_offset > $3",
+                    &[(topic_id as i32).into(), partition.into(), end.into()],
+                )?;
+                pgrx::Spi::run_with_args(
+                    "DELETE FROM kafgres_share_inflight
+                      WHERE topic_id = $1::oid AND partition = $2 AND record_offset >= $3",
+                    &[(topic_id as i32).into(), partition.into(), end.into()],
+                )?;
+                crate::handlers::txn::reconcile_transactions(store, topic_id, partition, end)
+            })
+        },
+        |message| HandlerError::Internal(message.to_string()),
+    )
+}
+
+/// Retry a fenced partition, serving it again once its reconcile commits; a dropped one is
+/// simply unfenced. One per pass, the one due soonest, and each backs off to 10 minutes: a
+/// retry scans the partition's tail on the worker, and a damaged segment fails it every time.
+fn retry_fenced(srv: &Server) {
+    use crate::storage::fence;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    const EVERY_N_TICKS: u64 = 2_000; // ~10s at the default 5ms tick
+    const FIRST: Duration = Duration::from_secs(10);
+    const MOST: Duration = Duration::from_secs(600);
+    thread_local! {
+        static BACKOFF: RefCell<HashMap<(u32, i32), (Instant, Duration)>> =
+            RefCell::new(HashMap::new());
+    }
+    if !srv.due(EVERY_N_TICKS) {
+        return;
+    }
+    let now = Instant::now();
+    let fenced = fence::fenced();
+    let next = BACKOFF.with(|b| {
+        let mut b = b.borrow_mut();
+        b.retain(|k, _| fenced.contains(k));
+        fenced
+            .iter()
+            .map(|&k| (k, b.get(&k).map_or(now, |&(at, _)| at)))
+            .filter(|&(_, at)| at <= now)
+            .min_by_key(|&(_, at)| at)
+            .map(|(k, _)| k)
+    });
+    if let Some((topic_id, partition)) = next {
+        let result = BackgroundWorker::transaction(|| {
+            crate::dbtx::guarded(|| {
+                let exists = crate::meta::all_partitions()?.contains(&(topic_id, partition));
+                if exists {
+                    reconcile_partition(&mut *crate::storage::open(), topic_id, partition)?;
+                }
+                Ok(exists)
+            })
+        });
+        match result {
+            Ok(true) => {
+                fence::lift(topic_id, partition);
+                log!("kafgres: reconciled topic {topic_id} partition {partition}; serving it");
+            }
+            Ok(false) => fence::lift(topic_id, partition),
+            Err(e) => {
+                let delay = BACKOFF.with(|b| {
+                    let mut b = b.borrow_mut();
+                    let delay = b.get(&(topic_id, partition)).map_or(FIRST, |&(_, d)| (d * 2).min(MOST));
+                    b.insert((topic_id, partition), (now + delay, delay));
+                    delay
+                });
+                log!(
+                    "kafgres: topic {topic_id} partition {partition} is still not served, \
+                     retrying in {}s: {e}",
+                    delay.as_secs()
+                );
+            }
         }
     }
 }
@@ -1618,14 +1768,21 @@ fn expire_consumer_group_members(srv: &Server) {
     }
 }
 
-fn enforce_retention(srv: &mut Server) {
-    if !srv.due(crate::retention_check_ticks()) {
+fn expire_stale_transactions_tick(srv: &Server) {
+    const EVERY_N_TICKS: u64 = 2_000; // ~10s at the default 5ms tick, matching Kafka
+    if !srv.due(EVERY_N_TICKS) {
         return;
     }
     if let Err(e) = BackgroundWorker::transaction(|| {
         crate::dbtx::guarded(crate::handlers::txn::expire_stale_transactions)
     }) {
         log!("kafgres: could not expire stale transactions: {e}");
+    }
+}
+
+fn enforce_retention(srv: &mut Server) {
+    if !srv.due(crate::retention_check_ticks()) {
+        return;
     }
 
     if crate::storage_engine_guc() == "segment" {
