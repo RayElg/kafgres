@@ -707,6 +707,7 @@ pub extern "C-unwind" fn _PG_init() {
 
     // Registered unconditionally rather than only when `storage_engine=segment`: shared
     crate::storage::segment::init_shmem();
+    crate::storage::fence::init_shmem();
     {
         use crate::replication::{LAG_AT_MS, LAG_RECORDS};
         use crate::server::{BOOT_ID, EPOCHS_RAISED};

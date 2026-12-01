@@ -1539,6 +1539,14 @@ fn render_and_produce(
         return Err(e.to_string());
     }
 
+    // Before any append: past the first, a failure dead-letters the batch and duplicates on
+    // replay. The lane holds here until the partition is served again.
+    for (key, _) in &rendered {
+        let p = partition_for(&target, key.as_deref());
+        crate::storage::fence::check(target.topic_id, p)
+            .map_err(|e| format!("{} partition {p}: {e}", m.topic))?;
+    }
+
     let mut n = 0;
     let mut partitions = Appended::new();
     for (key, value) in rendered {
@@ -1695,15 +1703,19 @@ fn dead_letter(m: &Mapping, one: &str, err: &str) {
 }
 
 /// Plain `append`, not the pending+marker path: there is no caller transaction to tie visibility to.
+/// Same murmur2 as `kafgres_produce()`, so a key lands on one partition on either write path.
+fn partition_for(target: &Target, key: Option<&str>) -> i32 {
+    match key {
+        Some(k) => (crate::produce_sql::murmur2(k.as_bytes()) & 0x7fff_ffff) % target.partitions,
+        None => 0,
+    }
+}
+
 fn produce_rendered(target: &Target, key: Option<&str>, value: Option<&str>) -> Result<i32, String> {
     use crate::storage::RawBatch;
     use kafgres_codec::records::{build_batch, NewRecord, RecordBatch};
 
-    // Same murmur2 as `kafgres_produce()`, so a key lands on one partition on either write path.
-    let partition = match key {
-        Some(k) => (crate::produce_sql::murmur2(k.as_bytes()) & 0x7fff_ffff) % target.partitions,
-        None => 0,
-    };
+    let partition = partition_for(target, key);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

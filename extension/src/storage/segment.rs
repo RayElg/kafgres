@@ -2225,6 +2225,7 @@ impl LogStore for SegmentStore {
         batch: RawBatch,
         _txn: Option<&TxnContext>,
     ) -> StoreResult<i64> {
+        super::fence::check(topic, partition)?;
         // The epoch is taken from the slot under the same lock that hands out the offset, so the
         let seed = self.leader_epoch(topic, partition)?;
         // Read before the lock (SPI is not allowed under it) and cached: a roll threshold need not
@@ -2248,6 +2249,7 @@ impl LogStore for SegmentStore {
         max_bytes: usize,
         isolation: IsolationLevel,
     ) -> StoreResult<FetchSlice> {
+        super::fence::check(topic, partition)?;
         let log_start = self.log_start_offset(topic, partition)?;
         let high_watermark = self.high_watermark(topic, partition)?;
         let lso = self.last_stable_offset_impl(topic, partition)?;
@@ -2844,6 +2846,7 @@ impl LogStore for SegmentStore {
         batch: RawBatch,
         reserve: bool,
     ) -> StoreResult<(i64, i64)> {
+        super::fence::check(topic, partition)?;
         self.append_pending_impl(topic, partition, batch, reserve)
     }
 

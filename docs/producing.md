@@ -105,9 +105,13 @@ manage the table on the caller's behalf.
 
 A mapping made before owners were recorded (an install upgraded from 0.3.x) has no owner.
 It renders nothing, and holds the CDC slot whatever its `on_error`, until a superuser
-assigns the role it should render as:
+assigns the role it should render as. While it holds the slot, the slot's
+`confirmed_flush_lsn` does not advance, so Postgres keeps all WAL from that point and the
+disk fills. No change is lost: once the owner is set, the mapping renders everything
+since. Assign owners as part of the upgrade:
 
 ```sql
+SELECT mapping_name FROM kafgres_cdc_mappings WHERE owner IS NULL;
 UPDATE kafgres_cdc_mappings SET owner = 'cdc_admin' WHERE mapping_name = 'orders';
 ```
 

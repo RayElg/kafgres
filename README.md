@@ -190,6 +190,11 @@ runs.
 
 - **From before 0.4.0:** the update adds `kafgres_read()` ([docs/reading.md](docs/reading.md)).
   No role can execute it until it is granted.
+- **From 0.3.x, with CDC mappings (required step):** existing mappings have no owner and
+  render nothing until a superuser sets one with
+  `UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '<name>';`.
+  Until then the CDC slot does not advance and Postgres retains WAL until the disk fills
+  ([docs/producing.md](docs/producing.md#who-may-produce)).
 - **From 0.3.0:** transaction markers written before 0.3.1 have no
   `EndTransactionMarker` value, which Sarama cannot decode. They stay until
   retention removes their segments. A Sarama consumer can start after the last such

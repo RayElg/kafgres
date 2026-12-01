@@ -48,7 +48,14 @@ pub fn handle(
             &[id.into()],
         )
         .map_err(|e| HandlerError::Internal(e.to_string()))?;
-        super::txn::abort_abandoned(id)?;
+        if !super::txn::abort_abandoned(id)? {
+            return Ok(InitProducerIdResponse {
+                error_code: ErrorCode::ConcurrentTransactions.code(),
+                producer_id: -1,
+                producer_epoch: -1,
+                ..Default::default()
+            });
+        }
     }
     let (producer_id, epoch) = producer::init_producer_id(txn_id)?;
 

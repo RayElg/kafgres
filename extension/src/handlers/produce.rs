@@ -545,6 +545,8 @@ fn plan_partition(
     records: Option<&kafgres_codec::bytes::Bytes>,
     txn: TxnCtx<'_>,
 ) -> Result<PartitionPlan, AppendError> {
+    // Before the window check, whose rebuild reads the log and would answer REQUEST_TIMED_OUT.
+    crate::storage::fence::check(tid, index).map_err(AppendError::Store)?;
     let mut batches: Vec<(RecordBatch, Decision)> = Vec::new();
     let Some(records) = records.filter(|r| !r.is_empty()) else {
         return Ok(PartitionPlan {

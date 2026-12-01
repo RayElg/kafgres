@@ -338,6 +338,7 @@ impl LogStore for TableStore {
         batch: RawBatch,
         _txn: Option<&TxnContext>,
     ) -> StoreResult<i64> {
+        super::fence::check(topic, partition)?;
         // FOR UPDATE inside a scalar subquery so an unknown partition yields one NULL row, not zero.
         let next: i64 = Spi::get_one_with_args(
             "SELECT (SELECT next_offset FROM kafgres_partitions
@@ -435,6 +436,7 @@ impl LogStore for TableStore {
         max_bytes: usize,
         isolation: IsolationLevel,
     ) -> StoreResult<FetchSlice> {
+        super::fence::check(topic, partition)?;
         let high_watermark = self.high_watermark(topic, partition)?;
         let log_start = self.log_start_offset(topic, partition)?;
         let lso = stable_bound(topic, partition, high_watermark)?;

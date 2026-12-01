@@ -1070,6 +1070,13 @@ pub fn share_fetch(
             });
             let (records, acquired) = if budget == 0 || bytes_left == 0 {
                 (Vec::new(), Vec::new())
+            } else if let Err(e) = crate::storage::fence::check(topic_id, p.partition_index) {
+                // The acknowledgements above were applied; their outcome still goes back.
+                partitions.push(FetchPartitionData {
+                    acknowledge_error_code: ack_code.code(),
+                    ..fetch_error(p.partition_index, e.error_code())
+                });
+                continue;
             } else {
                 match acquire_and_read(
                     store, &group, &member, topic_id, p.partition_index, budget, per_partition,
@@ -1077,10 +1084,10 @@ pub fn share_fetch(
                     Ok(v) => v,
                     Err(e) => {
                         log!("kafgres: share fetch {name}-{}: {e}", p.partition_index);
-                        partitions.push(fetch_error(
-                            p.partition_index,
-                            ErrorCode::UnknownServerError,
-                        ));
+                        partitions.push(FetchPartitionData {
+                            acknowledge_error_code: ack_code.code(),
+                            ..fetch_error(p.partition_index, ErrorCode::UnknownServerError)
+                        });
                         continue;
                     }
                 }

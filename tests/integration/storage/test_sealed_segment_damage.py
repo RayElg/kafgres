@@ -1,5 +1,6 @@
 """A sealed segment that lost its tail is reported, never read as a shorter log, and an
-index entry pointing at the wrong batch costs a scan rather than skipped records."""
+index entry pointing at the wrong batch costs a scan rather than skipped records. A damaged
+segment fails its own partition's reads, not the node."""
 
 import socket
 import struct
@@ -18,6 +19,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 BATCHES = 120
+ERR_KAFKA_STORAGE_ERROR = 56
 
 
 @pytest.fixture
@@ -40,19 +42,23 @@ def value(i):
     return f"{i:05d}-{'x' * 300}"
 
 
-def produce_batches(topic):
-    """One record per batch, so the index has batch boundaries to name."""
+def produce_batches(topic, count=BATCHES):
+    """One record per batch, so the index has batch boundaries to name. Returns the error
+    of the last produce; any earlier one must succeed."""
     sock = socket.create_connection((BROKER_HOST, BROKER_PORT), timeout=20)
     try:
-        for i in range(BATCHES):
+        for i in range(count):
             header = struct.pack(">hhi", 0, 3, i) + struct.pack(">h", 6) + b"pytest"
             frame = header + produce_v3(topic, 0, record_batch([value(i).encode()]))
             sock.sendall(struct.pack(">i", len(frame)) + frame)
             size = struct.unpack(">i", read_exactly(sock, 4))[0]
             _, error, _ = parse_produce_v3(read_exactly(sock, size))
+            if count == 1:
+                return error
             assert error == 0, f"produce {i} failed with error {error}"
     finally:
         sock.close()
+    return 0
 
 
 def read_exactly(sock, n):
@@ -123,3 +129,53 @@ def test_an_index_entry_naming_a_later_batch_skips_nothing(topic):
     )
     got = [tuple(line.split(" ", 1)) for line in out.stdout.splitlines() if line]
     assert got == [(str(i), value(i)) for i in range(start, stop)], out.stderr[-500:]
+
+
+def kafka_values(topic, count):
+    out = subprocess.run(
+        ["docker", "run", "--rm", "--network", "host", CLIENTS, "kcat",
+         "-b", f"{BROKER_HOST}:{BROKER_PORT}", "-C", "-t", topic, "-p", "0",
+         "-o", "beginning", "-c", str(count), "-e", "-f", "%s\\n"],
+        capture_output=True, text=True, timeout=120,
+    )
+    return [line for line in out.stdout.splitlines() if line], out.stderr[-500:]
+
+
+@pytest.mark.parametrize("damage", ["truncate_mid", "length_flip"])
+def test_a_damaged_sealed_segment_fails_its_partition_not_the_node(topic, damage):
+    """After a restart over a damaged segment, every other topic is produced to and read
+    over Kafka and SQL, and the damaged partition's reads fail rather than skip."""
+    stem, entries = first_sealed(topic)
+    if damage == "truncate_mid":
+        sh(f"truncate -s {entries[-1][1] + 30} {stem}.log")
+    else:
+        # The high byte of a batch's length: the batch claims more than the file holds.
+        pos = entries[1][1] + 8
+        sh(f"printf '\\177' | dd of={stem}.log bs=1 seek={pos} conv=notrunc status=none")
+    other = f"undamaged-{damage.replace('_', '-')}"
+    sql(f"SELECT kafgres_drop_topic('{other}')")
+    sql(f"SELECT kafgres_create_topic('{other}', 1)")
+    try:
+        compose("restart", "postgres", timeout=180)
+        wait_ready()
+
+        deadline = time.time() + 60
+        while True:
+            try:
+                sql("SET statement_timeout = 5000; "
+                    f"SELECT kafgres_produce('{other}', 'k', 'by-sql')")
+                break
+            except RuntimeError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(2)
+        produce_batches(other)
+        got, err = kafka_values(other, 1 + BATCHES)
+        assert got == ["by-sql"] + [value(i) for i in range(BATCHES)], err
+        assert sql(f"SELECT count(*) FROM kafgres_read('{other}', 0)") == str(1 + BATCHES)
+
+        with pytest.raises(RuntimeError, match="offline"):
+            sql(f"SELECT count(*) FROM kafgres_read('{topic}', 0)")
+        assert produce_batches(topic, count=1) == ERR_KAFKA_STORAGE_ERROR
+    finally:
+        sql(f"SELECT kafgres_drop_topic('{other}')")

@@ -690,6 +690,13 @@ struct Checkpoints {
 static CHECKPOINTS: std::sync::Mutex<Checkpoints> =
     std::sync::Mutex::new(Checkpoints { known: None, skipped: None, cursor: 0 });
 
+/// Let the background rebuild try a partition it gave up on, now that it can be read.
+pub fn unskip(topic_id: u32, partition: i32) {
+    if let Some(s) = CHECKPOINTS.lock().unwrap_or_else(|e| e.into_inner()).skipped.as_mut() {
+        s.remove(&(topic_id, partition));
+    }
+}
+
 /// What one [`checkpoint_windows`] pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CheckpointPass {

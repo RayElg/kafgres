@@ -535,6 +535,8 @@ pub fn handle_end_txn(
         Finish::NotOurs | Finish::Overridden => {
             return Ok(unchanged(ErrorCode::InvalidProducerEpoch))
         }
+        // Retried by the client until the offline partition's marker lands.
+        Finish::Pending => return Ok(unchanged(ErrorCode::ConcurrentTransactions)),
         Finish::NotOpen { last } => {
             // Ending a transaction that was never begun, or one that has already ended,
             // is a state-machine answer, never fencing. A commit with nothing open is
@@ -646,6 +648,10 @@ pub enum Finish {
     NotOpen { last: Option<bool> },
     /// Ended with the outcome an operator had already forced; the caller must not be told
     Overridden,
+    /// Nothing written, nothing decided: a partition of it is offline (`storage::fence`),
+    /// and a marker cannot land there. The transaction stays open; Kafka answers
+    /// CONCURRENT_TRANSACTIONS while a transaction's markers cannot all be written.
+    Pending,
 }
 
 fn finish_transaction(
@@ -708,6 +714,12 @@ fn finish_transaction(
     })
     .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
+    // Before any marker: ending on some partitions would fix an outcome the transaction
+    // cannot yet reach on all, and every request that touches it would have to honour that.
+    // Until the partition is back the transaction holds the LSO of its other partitions too.
+    if partitions.iter().any(|&(t, p, _)| crate::storage::fence::is_fenced(t, p)) {
+        return Ok(Finish::Pending);
+    }
     let mut store = crate::storage::open();
     for (topic_id, partition, first_offset) in &partitions {
         append_marker(
@@ -781,7 +793,9 @@ fn finish_transaction(
 /// is returned in the same answer; Kafka answers CONCURRENT_TRANSACTIONS while its markers
 /// are written and NONE on the retry. Without the abort, the new instance's first commit
 /// would carry the abandoned records, and a `read_committed` consumer would see them.
-pub(super) fn abort_abandoned(transactional_id: &str) -> Result<(), HandlerError> {
+///
+/// `false` while a marker waits on an offline partition: the transaction is still open.
+pub(super) fn abort_abandoned(transactional_id: &str) -> Result<bool, HandlerError> {
     // By the transaction row's id, so one whose producer row is gone is found too; there
     // may then be two.
     let open: Vec<(i64, i16)> = Spi::connect(|client| {
@@ -809,13 +823,15 @@ pub(super) fn abort_abandoned(transactional_id: &str) -> Result<(), HandlerError
         // At the producer's current epoch, which the caller bumps next. Every outcome is
         // acceptable: ended concurrently, already forced by an operator (which fenced the
         // producer), or aborted here.
-        finish_transaction(producer_id, epoch, false)?;
+        if finish_transaction(producer_id, epoch, false)? == Finish::Pending {
+            return Ok(false);
+        }
         log!(
             "kafgres: aborted the open transaction of producer {producer_id} — \
              InitProducerId for '{transactional_id}' supersedes it"
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Bump a producer's epoch so its next request fails. Not optional: an unfenced producer
@@ -1101,14 +1117,28 @@ pub fn expire_stale_transactions() -> Result<usize, HandlerError> {
 
     loop {
         let now = now_millis();
+        // Not those on an offline partition, which cannot end yet: always the oldest, they
+        // would fill every batch.
+        let (fenced_topics, fenced_partitions): (Vec<i32>, Vec<i32>) =
+            crate::storage::fence::fenced().into_iter().map(|(t, p)| (t as i32, p)).unzip();
         let mut stale: Vec<(i64, i16)> = Spi::connect(|client| {
             let rows = client.select(
-                "SELECT producer_id, producer_epoch FROM kafgres_txns
+                "SELECT producer_id, producer_epoch FROM kafgres_txns t
                   WHERE state = 'ongoing' AND $1 - started_at > timeout_ms
+                    AND NOT EXISTS (
+                        SELECT 1 FROM kafgres_txn_partitions tp
+                          JOIN unnest($3::int[], $4::int[]) AS f(topic_id, partition)
+                            ON f.topic_id = tp.topic_id::int AND f.partition = tp.partition
+                         WHERE tp.producer_id = t.producer_id)
                   ORDER BY started_at
                   LIMIT $2",
                 None,
-                &[now.into(), MAX_PER_SWEEP.into()],
+                &[
+                    now.into(),
+                    MAX_PER_SWEEP.into(),
+                    fenced_topics.into(),
+                    fenced_partitions.into(),
+                ],
             )?;
             let mut out = Vec::new();
             for row in rows {
@@ -1146,7 +1176,9 @@ pub fn expire_stale_transactions() -> Result<usize, HandlerError> {
                         return Ok(false);
                     };
                     match finish_transaction(producer_id, epoch, false)? {
-                        Finish::NotOurs | Finish::NotOpen { .. } => return Ok(false),
+                        Finish::NotOurs | Finish::NotOpen { .. } | Finish::Pending => {
+                            return Ok(false)
+                        }
                         Finish::Overridden => return Ok(true),
                         Finish::Ended => {}
                     }
@@ -1234,7 +1266,7 @@ fn append_marker(
 ///    - Abort-index rows whose data survived (`first_offset < end`) but whose ABORT marker
 ///      was lost (`last_offset >= end`) get a fresh ABORT control batch appended and fsynced
 ///      so `read_committed` consumers terminate the abort instead of hiding later commits.
-/// 2. Segment ahead of WAL (failover when WAL lags the segment):
+/// 2. Segment ahead of WAL (failover when WAL lags the segment), done before step 1's appends:
 ///    - Scans the recent tail for ABORT control batches missing from `kafgres_txn_aborted`
 ///      and inserts the missing abort-index rows so aborted data is never exposed.
 pub fn reconcile_transactions(
@@ -1243,9 +1275,6 @@ pub fn reconcile_transactions(
     partition: i32,
     end: i64,
 ) -> Result<(), HandlerError> {
-    use kafgres_codec::records::{ControlBatchType, LENGTH_OFFSET};
-    use std::collections::{HashMap, HashSet};
-
     // Reset first_offset for any ongoing transaction whose data did not survive.
     Spi::run_with_args(
         "UPDATE kafgres_txn_partitions SET first_offset = -1
@@ -1261,6 +1290,10 @@ pub fn reconcile_transactions(
         &[(topic_id as i32).into(), partition.into(), end.into()],
     )
     .map_err(|e| HandlerError::Internal(e.to_string()))?;
+
+    // Read-only, and the step most likely to fail (a damaged segment): before any append, so
+    // a failure leaves nothing on disk for the rollback to strand.
+    rebuild_abort_index_from_tail(store, topic_id, partition, end)?;
 
     // Re-append missing ABORT markers for rows whose data survived but marker was lost.
     let missing_markers: Vec<(i64, i64, i16)> = Spi::connect(|client| {
@@ -1328,8 +1361,20 @@ pub fn reconcile_transactions(
             .map_err(|e| HandlerError::Internal(format!("syncing reconciled markers: {e}")))?;
     }
 
-    // Segment ahead of WAL (e.g. async failover where WAL lagged segment replication):
-    // scan the tail after window_checkpoint for ABORT control batches missing from the index.
+    Ok(())
+}
+
+/// Segment ahead of WAL (e.g. async failover where WAL lagged segment replication): scan the
+/// tail after window_checkpoint for ABORT control batches missing from the index.
+fn rebuild_abort_index_from_tail(
+    store: &mut dyn crate::storage::LogStore,
+    topic_id: u32,
+    partition: i32,
+    end: i64,
+) -> Result<(), HandlerError> {
+    use kafgres_codec::records::{ControlBatchType, LENGTH_OFFSET};
+    use std::collections::{HashMap, HashSet};
+
     let log_start = store
         .log_start_offset(topic_id, partition)
         .map_err(|e| HandlerError::Internal(e.to_string()))?;
@@ -1486,6 +1531,9 @@ fn finish_partition(
         return Ok(ErrorCode::InvalidProducerEpoch);
     }
     let first_offset: i64 = first_offset.parse().unwrap_or(-1);
+    if let Err(e) = crate::storage::fence::check(topic_id, partition) {
+        return Ok(e.error_code());
+    }
 
     let mut store = crate::storage::open();
     append_marker(

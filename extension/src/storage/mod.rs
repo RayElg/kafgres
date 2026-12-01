@@ -1,6 +1,7 @@
 //! Storage boundary: every read or write of log data goes through [`LogStore`].
 
 pub mod cursor;
+pub mod fence;
 pub mod pmeta;
 pub mod segment;
 pub mod table;
@@ -396,6 +397,8 @@ pub enum StoreError {
     /// Storage-level I/O or SQL failure.
     Io(String),
     NotImplemented(&'static str),
+    /// Fenced: its recovered log could not be reconciled at start (see [`fence`]).
+    PartitionOffline,
 }
 
 impl StoreError {
@@ -409,6 +412,8 @@ impl StoreError {
             StoreError::LeaderEpochUnsettled => ErrorCode::LeaderNotAvailable,
             StoreError::Io(_) => ErrorCode::KafkaStorageError,
             StoreError::NotImplemented(_) => ErrorCode::UnknownServerError,
+            // Kafka's answer for a partition whose log directory is offline; retriable.
+            StoreError::PartitionOffline => ErrorCode::KafkaStorageError,
         }
     }
 }
@@ -425,6 +430,11 @@ impl std::fmt::Display for StoreError {
             }
             StoreError::Io(m) => write!(f, "storage error: {m}"),
             StoreError::NotImplemented(what) => write!(f, "not implemented yet: {what}"),
+            StoreError::PartitionOffline => write!(
+                f,
+                "partition offline: its recovered log could not be reconciled, see the \
+                 server log"
+            ),
         }
     }
 }
@@ -703,6 +713,10 @@ mod tests {
         assert_eq!(
             StoreError::CorruptBatch.error_code(),
             ErrorCode::CorruptMessage
+        );
+        assert_eq!(
+            StoreError::PartitionOffline.error_code(),
+            ErrorCode::KafkaStorageError
         );
         // OFFSET_OUT_OF_RANGE drives auto.offset.reset, which is recovery but not a
         assert!(!ErrorCode::OffsetOutOfRange.is_retriable());
