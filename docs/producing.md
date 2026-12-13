@@ -97,8 +97,9 @@ the caller as the mapping's owner. The CDC worker renders each mapping (and any 
 of it) under that owner's privileges in a security-restricted context, so revoking
 `SELECT` on a source or enrichment table stops rendering via `on_error`. A mapping writes
 to its topic as its owner: with `kafgres.acls_enabled` on, defining one needs `WRITE` on
-the topic for `User:<role>`, as `kafgres_produce()` does, and the worker checks it again on
-every render, so revoking it stops the mapping via `on_error`. Only a mapping's owner or a
+the topic for `User:<role>` at host `localhost`, as `kafgres_produce()` does, and the worker
+checks it again at `localhost` on every render, so revoking it stops the mapping via
+`on_error`. Only a mapping's owner or a
 superuser can redefine, remove or snapshot it. Do not grant direct `INSERT`, `UPDATE`, or
 `DELETE` on `kafgres_cdc_mappings`; `kafgres_add_mapping` and `kafgres_remove_mapping`
 manage the table on the caller's behalf.
@@ -114,6 +115,13 @@ since. Assign owners as part of the upgrade:
 SELECT mapping_name FROM kafgres_cdc_mappings WHERE owner IS NULL;
 UPDATE kafgres_cdc_mappings SET owner = 'cdc_admin' WHERE mapping_name = 'orders';
 ```
+
+Ownership is stored by role OID (`regrole`), so `ALTER ROLE ... RENAME` keeps the mapping
+working (with `kafgres.acls_enabled` on, also update `kafgres_acls`, which matches by role
+name). Dropping the owner role leaves the mapping with a nonexistent owner, which holds the
+CDC slot under every `on_error` setting until a superuser reassigns `owner` with `UPDATE
+kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '<name>';` or removes the
+mapping.
 
 Until then only a superuser can redefine, remove or snapshot it. Creating the CDC
 slot still requires a superuser or a role with the `REPLICATION` attribute. A role without

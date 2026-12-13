@@ -8,8 +8,25 @@ pub fn init_220() {
     // make every mapping that predates the column the superuser's. Those stay NULL, and
     // render nothing until a superuser sets their owner.
     run_ddl(
-        "ALTER TABLE kafgres_cdc_mappings ADD COLUMN IF NOT EXISTS owner text",
+        "ALTER TABLE kafgres_cdc_mappings ADD COLUMN IF NOT EXISTS owner regrole",
         "add cdc mapping owner column",
+    );
+    // Migrate databases created on an earlier commit where owner was text.
+    run_ddl(
+        "DO $$
+         BEGIN
+             IF EXISTS (
+                 SELECT 1 FROM pg_catalog.pg_attribute
+                  WHERE attrelid = 'kafgres_cdc_mappings'::regclass
+                    AND attname = 'owner'
+                    AND atttypid <> 'regrole'::regtype
+                    AND NOT attisdropped
+             ) THEN
+                 ALTER TABLE kafgres_cdc_mappings ALTER COLUMN owner DROP DEFAULT;
+                 ALTER TABLE kafgres_cdc_mappings ALTER COLUMN owner TYPE regrole USING owner::regrole;
+             END IF;
+         END $$",
+        "migrate cdc mapping owner column to regrole",
     );
     // A build that added the column NOT NULL DEFAULT current_user has already stamped its
     // rows; those cannot be told apart, but new rows still need no NOT NULL.
@@ -19,7 +36,7 @@ pub fn init_220() {
     );
     // Only new rows: SET DEFAULT does not touch existing ones.
     run_ddl(
-        "ALTER TABLE kafgres_cdc_mappings ALTER COLUMN owner SET DEFAULT current_user",
+        "ALTER TABLE kafgres_cdc_mappings ALTER COLUMN owner SET DEFAULT current_user::regrole",
         "default new cdc mappings to their creator",
     );
 
@@ -32,17 +49,17 @@ pub fn init_220() {
          BEGIN
              IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
                  IF TG_OP = 'INSERT' THEN
-                     IF NEW.owner IS DISTINCT FROM current_user THEN
+                     IF NEW.owner IS DISTINCT FROM current_user::regrole THEN
                          RAISE EXCEPTION 'permission denied: cannot create CDC mapping owned by %', NEW.owner
                              USING ERRCODE = 'insufficient_privilege';
                      END IF;
                  ELSIF TG_OP = 'UPDATE' THEN
-                     IF OLD.owner IS DISTINCT FROM current_user OR NEW.owner IS DISTINCT FROM current_user THEN
+                     IF OLD.owner IS DISTINCT FROM current_user::regrole OR NEW.owner IS DISTINCT FROM current_user::regrole THEN
                          RAISE EXCEPTION 'permission denied: cannot modify CDC mapping owned by %', OLD.owner
                              USING ERRCODE = 'insufficient_privilege';
                      END IF;
                  ELSIF TG_OP = 'DELETE' THEN
-                     IF OLD.owner IS DISTINCT FROM current_user THEN
+                     IF OLD.owner IS DISTINCT FROM current_user::regrole THEN
                          RAISE EXCEPTION 'permission denied: cannot delete CDC mapping owned by %', OLD.owner
                              USING ERRCODE = 'insufficient_privilege';
                      END IF;

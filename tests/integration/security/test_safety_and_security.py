@@ -21,7 +21,7 @@ from conftest import (
     TXN_OFFSET_COMMIT,
     sql,
 )
-from support.docker import CLIENTS
+from support.docker import CLIENTS, compose
 
 ERR_NONE = 0
 ERR_TRANSACTIONAL_ID_AUTH_FAILED = 53
@@ -35,14 +35,12 @@ ERR_REQUEST_TIMED_OUT = 7
 ARCHIVE_LOCK_KEY = 0x7047_4B41_0000_0006
 
 
-def psql_as(role, statement):
-    return subprocess.run(
-        [
-            "docker", "compose", "exec", "-T", "postgres",
-            "psql", "-U", role, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-tAc", statement,
-        ],
-        capture_output=True, text=True,
-    )
+def psql_as(role, statement, host=None):
+    cmd = ["docker", "compose", "exec", "-T", "postgres", "psql"]
+    if host:
+        cmd.extend(["-h", host])
+    cmd.extend(["-U", role, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-tAc", statement])
+    return subprocess.run(cmd, capture_output=True, text=True)
 
 
 def produce(topic, values):
@@ -303,6 +301,144 @@ def test_a_mapping_writes_its_topic_only_while_its_owner_may():
         time.sleep(2)
 
 
+def test_cdc_mapping_survives_owner_rename_and_rejects_recreated_name():
+    old_role = "cdc_rename_old"
+    new_role = "cdc_rename_new"
+    mapping = "owner_rename_map"
+    topic = "cdc-owner-rename-topic"
+    sql(f"DELETE FROM kafgres_cdc_mappings WHERE mapping_name = '{mapping}'")
+    sql(f"DELETE FROM kafgres_cdc_errors WHERE mapping_name = '{mapping}'")
+    sql("DROP TABLE IF EXISTS public.owner_rename_src CASCADE")
+    for role in (old_role, new_role):
+        if sql(f"SELECT 1 FROM pg_roles WHERE rolname = '{role}'") == "1":
+            sql(f"REVOKE ALL ON kafgres_topics FROM {role}")
+            for fn in ("kafgres_add_mapping(text, text, text, text, text, text)", "kafgres_remove_mapping(text)"):
+                sql(f"REVOKE ALL ON FUNCTION {fn} FROM {role}")
+    sql(f"DROP ROLE IF EXISTS {old_role}")
+    sql(f"DROP ROLE IF EXISTS {new_role}")
+    sql(f"SELECT kafgres_drop_topic('{topic}')")
+    sql(f"SELECT kafgres_create_topic('{topic}', 1)")
+    sql("CREATE TABLE public.owner_rename_src (id int primary key, val text)")
+    sql(f"CREATE ROLE {old_role} LOGIN")
+    for fn in ("kafgres_add_mapping(text, text, text, text, text, text)", "kafgres_remove_mapping(text)"):
+        sql(f"GRANT EXECUTE ON FUNCTION {fn} TO {old_role}")
+    sql(f"GRANT SELECT ON kafgres_topics, public.owner_rename_src TO {old_role}")
+    try:
+        sql("SELECT kafgres_cdc_create_slot()")
+        r = psql_as(
+            old_role,
+            f"SELECT kafgres_add_mapping('{mapping}', 'public.owner_rename_src', '{topic}', "
+            f"$$new.val$$, $$new.id::text$$, NULL)",
+        )
+        assert r.returncode == 0, r.stderr
+
+        sql("INSERT INTO public.owner_rename_src VALUES (1, 'before-rename')")
+        sql("SELECT kafgres_cdc_drain(100)")
+        eventually(lambda: span_of(topic) == 1)
+
+        # Renaming the role keeps the mapping working and preserves ownership by OID.
+        sql(f"ALTER ROLE {old_role} RENAME TO {new_role}")
+        sql("INSERT INTO public.owner_rename_src VALUES (2, 'after-rename')")
+        sql("SELECT kafgres_cdc_drain(100)")
+        eventually(lambda: span_of(topic) == 2)
+
+        r = psql_as(
+            new_role,
+            f"SELECT kafgres_add_mapping('{mapping}', 'public.owner_rename_src', '{topic}', "
+            f"$$new.val || '!'$$, $$new.id::text$$, NULL)",
+        )
+        assert r.returncode == 0, r.stderr
+
+        # Dropping the owner role and recreating a new role with the same name must not
+        # let the new role hijack the mapping: it holds the slot until reassigned.
+        sql(f"REVOKE ALL ON kafgres_topics, public.owner_rename_src FROM {new_role}")
+        for fn in ("kafgres_add_mapping(text, text, text, text, text, text)", "kafgres_remove_mapping(text)"):
+            sql(f"REVOKE ALL ON FUNCTION {fn} FROM {new_role}")
+        sql(f"DROP ROLE {new_role}")
+
+        sql(f"CREATE ROLE {new_role} LOGIN")
+        for fn in ("kafgres_add_mapping(text, text, text, text, text, text)", "kafgres_remove_mapping(text)"):
+            sql(f"GRANT EXECUTE ON FUNCTION {fn} TO {new_role}")
+        sql(f"GRANT SELECT ON kafgres_topics, public.owner_rename_src TO {new_role}")
+
+        sql("INSERT INTO public.owner_rename_src VALUES (3, 'after-drop')")
+        sql("SELECT kafgres_cdc_drain(100)")
+        assert span_of(topic) == 2, "a recreated role with the same name rendered the old owner's mapping"
+        assert sql(f"SELECT count(*) FROM kafgres_cdc_errors WHERE mapping_name = '{mapping}'") == "0"
+
+        r = psql_as(new_role, f"SELECT kafgres_remove_mapping('{mapping}')")
+        assert r.returncode != 0 and "permission denied" in r.stderr.lower(), r.stderr
+
+        sql(f"UPDATE kafgres_cdc_mappings SET owner = 'postgres' WHERE mapping_name = '{mapping}'")
+        sql("SELECT kafgres_cdc_drain(100)")
+        eventually(lambda: span_of(topic) == 3)
+    finally:
+        sql(f"DELETE FROM kafgres_cdc_mappings WHERE mapping_name = '{mapping}'")
+        sql(f"DELETE FROM kafgres_cdc_errors WHERE mapping_name = '{mapping}'")
+        for role in (old_role, new_role):
+            if sql(f"SELECT 1 FROM pg_roles WHERE rolname = '{role}'") == "1":
+                sql(f"REVOKE ALL ON kafgres_topics FROM {role}")
+                for fn in ("kafgres_add_mapping(text, text, text, text, text, text)", "kafgres_remove_mapping(text)"):
+                    sql(f"REVOKE ALL ON FUNCTION {fn} FROM {role}")
+        sql("DROP TABLE IF EXISTS public.owner_rename_src CASCADE")
+        sql(f"DROP ROLE IF EXISTS {old_role}")
+        sql(f"DROP ROLE IF EXISTS {new_role}")
+        sql(f"SELECT kafgres_drop_topic('{topic}')")
+
+
+def test_cdc_mapping_acl_uses_localhost_at_define_and_render():
+    role = "cdc_host_writer"
+    mapping = "acl_host_checked"
+    topic = "cdc-acl-host-topic"
+    sql(f"DELETE FROM kafgres_cdc_mappings WHERE mapping_name = '{mapping}'")
+    sql(f"DELETE FROM kafgres_cdc_errors WHERE mapping_name = '{mapping}'")
+    sql("DROP TABLE IF EXISTS public.acl_host_src CASCADE")
+    sql(f"DROP ROLE IF EXISTS {role}")
+    sql(f"SELECT kafgres_drop_topic('{topic}')")
+    sql(f"SELECT kafgres_create_topic('{topic}', 1)")
+    sql("CREATE TABLE public.acl_host_src (id int primary key)")
+    sql(f"CREATE ROLE {role} LOGIN")
+    sql(f"GRANT EXECUTE ON FUNCTION kafgres_add_mapping(text, text, text, text, text, text) TO {role}")
+    sql(f"GRANT SELECT ON kafgres_topics, public.acl_host_src TO {role}")
+    sql("DELETE FROM kafgres_acls")
+    sql("ALTER SYSTEM SET kafgres.acls_enabled = on")
+    sql("SELECT pg_reload_conf()")
+    time.sleep(2)
+    add = (f"SELECT kafgres_add_mapping('{mapping}', 'public.acl_host_src', '{topic}', "
+           f"$$new.id::text$$, NULL, NULL)")
+    try:
+        # Granting only the client's TCP IP must be refused at define time because the
+        # background worker renders on the server and checks host 'localhost'.
+        sql(f"SELECT kafgres_add_acl('User:{role}', 'WRITE', 'TOPIC', '{topic}', 'ALLOW', 'LITERAL', '127.0.0.1')")
+        time.sleep(2)
+        r = psql_as(role, add, host="127.0.0.1")
+        assert r.returncode != 0 and "not allowed to write" in r.stderr.lower(), r.stderr
+
+        # Granting 'localhost' allows both defining over 127.0.0.1 and rendering in the worker.
+        sql("DELETE FROM kafgres_acls")
+        sql(f"SELECT kafgres_add_acl('User:{role}', 'WRITE', 'TOPIC', '{topic}', 'ALLOW', 'LITERAL', 'localhost')")
+        time.sleep(2)
+        r = psql_as(role, add, host="127.0.0.1")
+        assert r.returncode == 0, r.stderr
+
+        sql("SELECT kafgres_cdc_create_slot()")
+        sql("INSERT INTO public.acl_host_src VALUES (1)")
+        sql("SELECT kafgres_cdc_drain(100)")
+        eventually(lambda: span_of(topic) == 1)
+    finally:
+        sql("ALTER SYSTEM RESET kafgres.acls_enabled")
+        sql("SELECT pg_reload_conf()")
+        sql("DELETE FROM kafgres_acls")
+        sql(f"DELETE FROM kafgres_cdc_mappings WHERE mapping_name = '{mapping}'")
+        sql(f"DELETE FROM kafgres_cdc_errors WHERE mapping_name = '{mapping}'")
+        sql(f"REVOKE ALL ON kafgres_topics FROM {role}")
+        sql(f"REVOKE ALL ON FUNCTION kafgres_add_mapping(text, text, text, text, text, text) FROM {role}")
+        sql("DROP TABLE IF EXISTS public.acl_host_src CASCADE")
+        sql(f"DROP ROLE IF EXISTS {role}")
+        sql(f"SELECT kafgres_drop_topic('{topic}')")
+        time.sleep(2)
+
+
 def test_transactional_id_acls_are_enforced():
     topic = "txn-acl-enforce-topic"
     sql(f"SELECT kafgres_drop_topic('{topic}')")
@@ -541,3 +677,64 @@ def test_producer_epoch_ceiling_rotates_producer_id():
     finally:
         sql(f"DELETE FROM kafgres_txns WHERE transactional_id = '{txn_id}'")
         sql(f"DELETE FROM kafgres_producers WHERE transactional_id = '{txn_id}'")
+
+
+def _wait_broker_ready(timeout_s=120):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if compose("exec", "-T", "postgres", "pg_isready", "-U", "postgres").returncode == 0:
+            try:
+                if sql("SELECT count(*) FROM pg_stat_activity "
+                       "WHERE backend_type = 'kafgres_broker'") == "1":
+                    return
+            except RuntimeError:
+                pass
+        time.sleep(2)
+    raise AssertionError("the server did not come back")
+
+
+def test_empty_partition_abort_does_not_invent_abort_row_on_restart():
+    topic = "empty-abort-restart-topic"
+    txn_id = "empty-abort-restart-txn"
+    sql(f"SELECT kafgres_drop_topic('{topic}')")
+    sql(f"DELETE FROM kafgres_txns WHERE transactional_id = '{txn_id}'")
+    sql(f"DELETE FROM kafgres_producers WHERE transactional_id = '{txn_id}'")
+    sql(f"SELECT kafgres_create_topic('{topic}', 1)")
+    try:
+        tid = int(sql(f"SELECT topic_id::int FROM kafgres_topics WHERE name = '{topic}'"))
+        with socket.create_connection((BROKER_HOST, BROKER_PORT), timeout=15) as sock:
+            resp = send_frame(sock, INIT_PRODUCER_ID, 0, 1, _ns(txn_id) + struct.pack(">i", 60000))
+            (_throttle, code, pid, epoch) = struct.unpack_from(">ihqh", resp, 0)
+            assert code == ERR_NONE, (code, pid, epoch)
+
+            body = _s(txn_id) + struct.pack(">qhi", pid, epoch, 1) + _s(topic) + struct.pack(">ii", 1, 0)
+            resp = send_frame(sock, ADD_PARTITIONS_TO_TXN, 0, 2, body)
+            off = 4 + 4 + 2 + len(topic) + 4 + 4
+            (code,) = struct.unpack_from(">h", resp, off)
+            assert code == ERR_NONE, f"AddPartitionsToTxn code={code}"
+
+            # Abort immediately without producing any batch to the partition.
+            body = _s(txn_id) + struct.pack(">qhb", pid, epoch, 0)
+            resp = send_frame(sock, END_TXN, 0, 3, body)
+            (_throttle, code) = struct.unpack_from(">ih", resp, 0)
+            assert code == ERR_NONE, f"EndTxn(abort) code={code}"
+
+        assert sql(f"SELECT count(*) FROM kafgres_txn_aborted WHERE topic_id = {tid}::oid") == "0"
+
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        compose("restart", "postgres", timeout=180, check=True)
+        _wait_broker_ready()
+        # Trigger a broker query to ensure epochs/recovery have completed.
+        with socket.create_connection((BROKER_HOST, BROKER_PORT), timeout=15) as sock:
+            resp = send_frame(sock, LIST_OFFSETS, 2, 4, struct.pack(">ibi", -1, 0, 1) + _s(topic) + struct.pack(">iiq", 1, 0, -1))
+            off = 4 + 4 + 2 + len(topic) + 4
+            (part, err, _ts, offset) = struct.unpack_from(">ihqq", resp, off)
+            assert err == ERR_NONE and part == 0 and offset >= 1, (part, err, offset)
+
+        assert sql(f"SELECT count(*) FROM kafgres_txn_aborted WHERE topic_id = {tid}::oid") == "0"
+        logs = compose("logs", "--since", since, "postgres", check=True).stdout
+        assert f"reconstructed missing abort-index row for producer {pid} on topic {tid}" not in logs
+    finally:
+        sql(f"DELETE FROM kafgres_txns WHERE transactional_id = '{txn_id}'")
+        sql(f"DELETE FROM kafgres_producers WHERE transactional_id = '{txn_id}'")
+        sql(f"SELECT kafgres_drop_topic('{topic}')")

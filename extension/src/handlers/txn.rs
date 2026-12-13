@@ -1373,7 +1373,7 @@ fn rebuild_abort_index_from_tail(
     end: i64,
 ) -> Result<(), HandlerError> {
     use kafgres_codec::records::{ControlBatchType, LENGTH_OFFSET};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     let log_start = store
         .log_start_offset(topic_id, partition)
@@ -1393,8 +1393,6 @@ fn rebuild_abort_index_from_tail(
         .min(end);
     let mut at = scan_from;
     let mut first_seen: HashMap<i64, i64> = HashMap::new();
-    // Producers with a marker earlier in the scan.
-    let mut ended: HashSet<i64> = HashSet::new();
     while at < end {
         let slice = store
             .read(
@@ -1437,37 +1435,17 @@ fn rebuild_abort_index_from_tail(
                 first_seen.entry(pid).or_insert(batch_base);
                 continue;
             }
-            let marked_before = !ended.insert(pid);
             match batch.control_type() {
                 Some(ControlBatchType::Commit) => {
                     first_seen.remove(&pid);
                 }
                 Some(ControlBatchType::Abort) => {
-                    let first = match first_seen.remove(&pid) {
-                        Some(first) => first,
-                        // Its own marker earlier in the scan: this transaction wrote nothing here.
-                        None if marked_before => continue,
-                        // Begun before the scan. `first_offset` is the conflict key, and an
-                        // upsert there would take over another producer's entry.
-                        None => {
-                            let taken = Spi::get_one_with_args::<bool>(
-                                "SELECT EXISTS (SELECT 1 FROM kafgres_txn_aborted
-                                                 WHERE topic_id = $1::oid AND partition = $2
-                                                   AND first_offset = $3)",
-                                &[(topic_id as i32).into(), partition.into(), scan_from.into()],
-                            )
-                            .map_err(|e| HandlerError::Internal(e.to_string()))?
-                            .unwrap_or(false);
-                            if taken {
-                                log!(
-                                    "kafgres: ABORT marker for producer {pid} at {batch_base} on \
-                                     topic {topic_id} partition {partition} has no abort-index \
-                                     row, and its start precedes offset {scan_from}"
-                                );
-                                continue;
-                            }
-                            scan_from
-                        }
+                    // No data batch from this producer appeared in [scan_from, batch_base): either
+                    // the transaction wrote nothing to this partition (first_offset < 0, intentionally
+                    // unindexed by append_marker) or it began before scan_from, where recording
+                    // [scan_from, batch_base] would not cover the earlier batches anyway.
+                    let Some(first) = first_seen.remove(&pid) else {
+                        continue;
                     };
                     let already = crate::storage::pmeta::aborted_at(
                         topic_id,
