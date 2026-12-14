@@ -31,6 +31,7 @@ fn valid_source(source: &str) -> bool {
 }
 
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_add_mapping(
     mapping_name: &str,
     source_table: &str,
@@ -55,6 +56,13 @@ fn kafgres_add_mapping(
 
     render_check(source_table, value_expr, key_expr, filter_expr);
 
+    let caller = current_role_name().unwrap_or_else(|e| error!("kafgres: {e}"));
+    let caller_oid = unsafe { pg_sys::GetUserId() };
+    let caller_is_super = unsafe { pg_sys::superuser() };
+    // The CDC worker renders on the server and checks "localhost" in `render_phase`, so check
+    // with the same host here rather than the defining client's address.
+    crate::acl::sql_require(crate::acl::Operation::Write, &caller, "localhost", topic);
+
     // Created here, before this transaction writes, unless that would wait on a long
     // transaction. Otherwise the worker creates it once the mapping commits; not an error,
     // but changes before the slot is ready are not captured.
@@ -74,40 +82,92 @@ fn kafgres_add_mapping(
         }
     }
 
-    Spi::run_with_args(
-        "INSERT INTO kafgres_cdc_mappings
-                (mapping_name, source_table, topic, key_expr, value_expr, filter_expr)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (mapping_name) DO UPDATE SET
-            source_table = EXCLUDED.source_table,
-            topic = EXCLUDED.topic,
-            key_expr = EXCLUDED.key_expr,
-            value_expr = EXCLUDED.value_expr,
-            filter_expr = EXCLUDED.filter_expr,
-            -- A new definition renders whatever the slot replays, not only what follows it.
-            delivered_lsn = NULL,
-            delivered_seq = NULL",
-        &[
-            mapping_name.into(),
-            source_table.into(),
-            topic.into(),
-            key_expr.into(),
-            value_expr.into(),
-            filter_expr.into(),
-        ],
-    )
-    .unwrap_or_else(|e| error!("kafgres: {e}"));
+    // Write under the bootstrap superuser so callers only need EXECUTE on this function
+    // (not direct DML on kafgres_cdc_mappings), while recording `caller` as the owner.
+    {
+        let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
+        if !caller_is_super {
+            refuse_unless_owner(mapping_name, caller_oid);
+        }
+        Spi::run_with_args(
+            "INSERT INTO kafgres_cdc_mappings
+                    (mapping_name, source_table, topic, key_expr, value_expr, filter_expr, owner)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::regrole)
+             ON CONFLICT (mapping_name) DO UPDATE SET
+                source_table = EXCLUDED.source_table,
+                topic = EXCLUDED.topic,
+                key_expr = EXCLUDED.key_expr,
+                value_expr = EXCLUDED.value_expr,
+                filter_expr = EXCLUDED.filter_expr,
+                owner = EXCLUDED.owner,
+                -- A new definition renders whatever the slot replays, not only what follows it.
+                delivered_lsn = NULL,
+                delivered_seq = NULL",
+            &[
+                mapping_name.into(),
+                source_table.into(),
+                topic.into(),
+                key_expr.into(),
+                value_expr.into(),
+                filter_expr.into(),
+                caller_oid.into(),
+            ],
+        )
+        .unwrap_or_else(|e| error!("kafgres: {e}"));
+    }
     true
 }
 
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_remove_mapping(mapping_name: &str) -> bool {
+    let caller_oid = unsafe { pg_sys::GetUserId() };
+    let caller_is_super = unsafe { pg_sys::superuser() };
+    let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
+    if !caller_is_super {
+        refuse_unless_owner(mapping_name, caller_oid);
+    }
     Spi::run_with_args(
         "DELETE FROM kafgres_cdc_mappings WHERE mapping_name = $1",
         &[mapping_name.into()],
     )
     .unwrap_or_else(|e| error!("kafgres: {e}"));
     true
+}
+
+/// For a non-superuser: an existing mapping must be the caller's. One with no owner (made
+/// before owners were recorded) is left to a superuser, who knows whose it was.
+fn refuse_unless_owner(mapping_name: &str, caller_oid: pg_sys::Oid) {
+    let existing: Option<(pg_sys::Oid, String)> = Spi::connect(|client| {
+        let rows = client.select(
+            "SELECT COALESCE(owner::oid, 0::oid), COALESCE(owner::text, '')
+               FROM kafgres_cdc_mappings WHERE mapping_name = $1",
+            Some(1),
+            &[mapping_name.into()],
+        )?;
+        for r in rows {
+            let oid = r.get::<pg_sys::Oid>(1)?.unwrap_or(pg_sys::InvalidOid);
+            let name = utf8(r.get::<Utf8Text>(2)?).unwrap_or_default();
+            return Ok::<_, pgrx::spi::Error>(Some((oid, name)));
+        }
+        Ok(None)
+    })
+    .unwrap_or_else(|e| error!("kafgres: {e}"));
+    let denied = match existing {
+        None => return,
+        Some((oid, _)) if oid == caller_oid => return,
+        Some((oid, _)) if oid == pg_sys::InvalidOid => {
+            format!("kafgres: permission denied: mapping {mapping_name:?} has no owner")
+        }
+        Some((_, owner)) => {
+            format!("kafgres: permission denied: mapping {mapping_name:?} is owned by {owner:?}")
+        }
+    };
+    pgrx::ereport!(
+        pgrx::PgLogLevel::ERROR,
+        pgrx::PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
+        denied
+    );
 }
 
 fn mapping_query(
@@ -1269,6 +1329,9 @@ struct Mapping {
     key_expr: Option<String>,
     filter_expr: Option<String>,
     on_error: String,
+    /// None for a mapping made before owners were recorded: it renders nothing until a
+    /// superuser sets one.
+    owner: Option<pg_sys::Oid>,
     /// The last change this mapping rendered, so a replay held for another mapping skips it.
     delivered: Option<Pos>,
 }
@@ -1276,9 +1339,72 @@ struct Mapping {
 fn same_definitions(a: &[Mapping], b: &[Mapping]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| {
-            (&x.name, &x.source, &x.topic, &x.value_expr, &x.key_expr, &x.filter_expr, &x.on_error)
-                == (&y.name, &y.source, &y.topic, &y.value_expr, &y.key_expr, &y.filter_expr, &y.on_error)
+            (&x.name, &x.source, &x.topic, &x.value_expr, &x.key_expr, &x.filter_expr, &x.on_error, &x.owner)
+                == (&y.name, &y.source, &y.topic, &y.value_expr, &y.key_expr, &y.filter_expr, &y.on_error, &y.owner)
         })
+}
+
+/// Switches the current user to a mapping's owner in a security-restricted context.
+struct AsRole {
+    user: pg_sys::Oid,
+    context: std::os::raw::c_int,
+}
+
+impl AsRole {
+    fn enter(role_oid: pg_sys::Oid) -> Self {
+        let mut user = pg_sys::InvalidOid;
+        let mut context = 0;
+        unsafe {
+            pg_sys::GetUserIdAndSecContext(&mut user, &mut context);
+            pg_sys::SetUserIdAndSecContext(
+                role_oid,
+                context
+                    | pg_sys::SECURITY_LOCAL_USERID_CHANGE as std::os::raw::c_int
+                    | pg_sys::SECURITY_RESTRICTED_OPERATION as std::os::raw::c_int,
+            );
+        }
+        AsRole { user, context }
+    }
+}
+
+impl Drop for AsRole {
+    fn drop(&mut self) {
+        unsafe { pg_sys::SetUserIdAndSecContext(self.user, self.context) };
+    }
+}
+
+fn current_role_name() -> Result<String, String> {
+    read_one::<String>("SELECT current_user::text", &[])?
+        .ok_or_else(|| "could not determine current_user".to_string())
+}
+
+/// The owner's role oid, current name, and whether it is a superuser.
+fn owner_role(m: &Mapping) -> Result<(pg_sys::Oid, String, bool), String> {
+    let Some(owner_oid) = m.owner else {
+        return Err(format!(
+            "mapping {:?} has no owner, so it renders nothing; a superuser must set one with \
+             UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '{}'",
+            m.name,
+            m.name.replace('\'', "''")
+        ));
+    };
+    let found: Option<(String, bool)> = Spi::connect(|client| {
+        let rows = client.select(
+            "SELECT rolname::text, rolsuper FROM pg_catalog.pg_roles WHERE oid = $1",
+            Some(1),
+            &[owner_oid.into()],
+        )?;
+        for r in rows {
+            if let Some(name) = utf8(r.get::<Utf8Text>(1)?) {
+                return Ok::<_, pgrx::spi::Error>(Some((name, r.get::<bool>(2)?.unwrap_or(false))));
+            }
+        }
+        Ok(None)
+    })
+    .map_err(|e| e.to_string())?;
+    found
+        .map(|(name, is_super)| (owner_oid, name, is_super))
+        .ok_or_else(|| format!("mapping owner role (oid {}) does not exist", owner_oid.to_u32()))
 }
 
 /// A read-only SPI query uses the active snapshot, which in a worker step predates commits
@@ -1294,7 +1420,7 @@ fn load_mappings() -> Result<Vec<Mapping>, String> {
     Spi::connect(|client| {
         let rows = client.select(
             "SELECT mapping_name, source_table, topic, value_expr, key_expr, filter_expr,
-                    on_error, delivered_lsn::text, delivered_seq
+                    on_error, owner::oid, delivered_lsn::text, delivered_seq
                FROM kafgres_cdc_mappings WHERE enabled ORDER BY mapping_name",
             None,
             &[],
@@ -1309,7 +1435,8 @@ fn load_mappings() -> Result<Vec<Mapping>, String> {
                 key_expr: utf8(r.get::<Utf8Text>(5)?),
                 filter_expr: utf8(r.get::<Utf8Text>(6)?),
                 on_error: utf8(r.get::<Utf8Text>(7)?).unwrap_or_else(|| "skip".into()),
-                delivered: match (r.get::<String>(8)?, r.get::<i64>(9)?) {
+                owner: r.get::<pg_sys::Oid>(8)?,
+                delivered: match (r.get::<String>(9)?, r.get::<i64>(10)?) {
                     (Some(lsn), Some(seq)) => parse_lsn(&lsn).map(|end| (end, seq)),
                     _ => None,
                 },
@@ -1348,10 +1475,36 @@ fn render(
         m.key_expr.as_deref(),
         m.filter_expr.as_deref(),
     );
+    let (owner_oid, _, _) = owner_role(m)?;
+    let qualified_source = if m.source != TRANSACTION_SOURCE {
+        let (schema, table) = split_source(&m.source);
+        Some(format!("{}.{}", quote_ident(&schema), quote_ident(&table)))
+    } else {
+        None
+    };
+
+    // Save/restore user & security context around `atomically` because a Postgres ERROR
+    // longjmp inside the savepoint skips Rust Drop and subtransaction rollback does not
+    // restore SetUserIdAndSecContext.
+    let mut saved_user = pg_sys::InvalidOid;
+    let mut saved_ctx = 0;
+    unsafe { pg_sys::GetUserIdAndSecContext(&mut saved_user, &mut saved_ctx) };
+
     // In a savepoint: uncontained, one bad row aborts the whole worker transaction.
     let rendered = crate::dbtx::atomically(
         || {
             Spi::run("SET LOCAL statement_timeout = '30s'").map_err(|e| e.to_string())?;
+            let _as_owner = AsRole::enter(owner_oid);
+            if let Some(ref src) = qualified_source {
+                let has_priv = read_one::<bool>(
+                    "SELECT pg_catalog.has_table_privilege($1::regclass, 'SELECT')",
+                    &[ServerText(src).into()],
+                )?
+                .unwrap_or(false);
+                if !has_priv {
+                    return Err(format!("permission denied for table {}", m.source));
+                }
+            }
             Spi::connect(|client| {
                 let rows = client.select(&sql, None, &[ServerText(changes).into()])?;
                 let mut out = Vec::new();
@@ -1363,7 +1516,9 @@ fn render(
             .map_err(|e| e.to_string())
         },
         |caught| caught.to_string(),
-    )?;
+    );
+    unsafe { pg_sys::SetUserIdAndSecContext(saved_user, saved_ctx) };
+    let rendered = rendered?;
 
     // Checked here, so an oversize record fails as a render and takes the per-change retry.
     let mut total = 0usize;
@@ -1398,6 +1553,14 @@ fn render_and_produce(
         return Err(e.to_string());
     }
 
+    // Before any append: past the first, a failure dead-letters the batch and duplicates on
+    // replay. The lane holds here until the partition is served again.
+    for (key, _) in &rendered {
+        let p = partition_for(&target, key.as_deref());
+        crate::storage::fence::check(target.topic_id, p)
+            .map_err(|e| format!("{} partition {p}: {e}", m.topic))?;
+    }
+
     let mut n = 0;
     let mut partitions = Appended::new();
     for (key, value) in rendered {
@@ -1428,7 +1591,23 @@ fn render_phase(
     columns: &[(String, String)],
     changes: &str,
 ) -> Result<Option<(Target, Vec<(Option<String>, Option<String>)>)>, String> {
-    let target = match resolve_topic(&m.topic) {
+    // Pre-upgrade ownerless mapping: not dead-lettered even under 'skip' — the
+    // changes are fine and render once a superuser assigns an owner.
+    if m.owner.is_none() {
+        return Err(owner_role(m).unwrap_err());
+    }
+    let resolved = owner_role(m).and_then(|(_, owner_name, owner_is_super)| {
+        resolve_topic(&m.topic).and_then(|t| {
+            // Checked on every render, so revoking the owner's WRITE stops the mapping as it
+            // would stop the owner's own produce.
+            match crate::acl::role_may(crate::acl::Operation::Write, &owner_name, owner_is_super, "localhost", &m.topic) {
+                Ok(true) => Ok(t),
+                Ok(false) => Err(format!("User:{owner_name} is not allowed to write topic {:?}", m.topic)),
+                Err(e) => Err(format!("could not read kafgres_acls: {e}")),
+            }
+        })
+    });
+    let target = match resolved {
         Ok(t) => t,
         Err(e) => {
             if m.on_error == "stall" {
@@ -1541,16 +1720,20 @@ fn dead_letter(m: &Mapping, one: &str, err: &str) {
     }
 }
 
+/// Same murmur2 as `kafgres_produce()`, so a key lands on one partition on either write path.
+fn partition_for(target: &Target, key: Option<&str>) -> i32 {
+    match key {
+        Some(k) => (crate::produce_sql::murmur2(k.as_bytes()) & 0x7fff_ffff) % target.partitions,
+        None => 0,
+    }
+}
+
 /// Plain `append`, not the pending+marker path: there is no caller transaction to tie visibility to.
 fn produce_rendered(target: &Target, key: Option<&str>, value: Option<&str>) -> Result<i32, String> {
     use crate::storage::RawBatch;
     use kafgres_codec::records::{build_batch, NewRecord, RecordBatch};
 
-    // Same murmur2 as `kafgres_produce()`, so a key lands on one partition on either write path.
-    let partition = match key {
-        Some(k) => (crate::produce_sql::murmur2(k.as_bytes()) & 0x7fff_ffff) % target.partitions,
-        None => 0,
-    };
+    let partition = partition_for(target, key);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1854,9 +2037,21 @@ fn snapshot_page(
 fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<bool, String> {
     let m = load_mapping(&st.name)?
         .ok_or_else(|| format!("mapping {:?} disappeared mid-snapshot", st.name))?;
+    let (owner_oid, _, _) = owner_role(&m)?;
     let pk = primary_key_of(&st.source)?;
     let shape = shape_of(&st.source)?;
-    let (changes, last, n) = snapshot_page(&st.source, &pk, &shape, st.cursor.as_deref(), limit)?;
+    let mut saved_user = pg_sys::InvalidOid;
+    let mut saved_ctx = 0;
+    unsafe { pg_sys::GetUserIdAndSecContext(&mut saved_user, &mut saved_ctx) };
+    let page = crate::dbtx::atomically(
+        || {
+            let _as_owner = AsRole::enter(owner_oid);
+            snapshot_page(&st.source, &pk, &shape, st.cursor.as_deref(), limit)
+        },
+        |caught| caught.to_string(),
+    );
+    unsafe { pg_sys::SetUserIdAndSecContext(saved_user, saved_ctx) };
+    let (changes, last, n) = page?;
 
     let appended = if n > 0 { render_and_produce(&m, &shape, &changes)?.1 } else { Appended::new() };
 
@@ -1887,7 +2082,7 @@ fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<bool, String> {
 fn load_mapping(name: &str) -> Result<Option<Mapping>, String> {
     Spi::connect(|client| {
         let rows = client.select(
-            "SELECT mapping_name, source_table, topic, value_expr, key_expr, filter_expr, on_error
+            "SELECT mapping_name, source_table, topic, value_expr, key_expr, filter_expr, on_error, owner::oid
                FROM kafgres_cdc_mappings WHERE mapping_name = $1",
             Some(1),
             &[ServerText(name).into()],
@@ -1901,6 +2096,7 @@ fn load_mapping(name: &str) -> Result<Option<Mapping>, String> {
                 key_expr: utf8(r.get::<Utf8Text>(5)?),
                 filter_expr: utf8(r.get::<Utf8Text>(6)?),
                 on_error: utf8(r.get::<Utf8Text>(7)?).unwrap_or_else(|| "skip".into()),
+                owner: r.get::<pg_sys::Oid>(8)?,
                 delivered: None,
             }));
         }
@@ -1950,10 +2146,17 @@ pub fn snapshot_worker() -> Result<usize, String> {
 }
 
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_snapshot_mapping(mapping_name: &str) -> bool {
+    let caller_oid = unsafe { pg_sys::GetUserId() };
+    let caller_is_super = unsafe { pg_sys::superuser() };
+    let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
     let Some(m) = load_mapping(mapping_name).unwrap_or_else(|e| error!("kafgres: {e}")) else {
         error!("kafgres: no such mapping {mapping_name:?}");
     };
+    if !caller_is_super {
+        refuse_unless_owner(mapping_name, caller_oid);
+    }
     primary_key_of(&m.source).unwrap_or_else(|e| error!("kafgres: {e}"));
 
     Spi::run_with_args(

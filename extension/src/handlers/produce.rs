@@ -545,6 +545,8 @@ fn plan_partition(
     records: Option<&kafgres_codec::bytes::Bytes>,
     txn: TxnCtx<'_>,
 ) -> Result<PartitionPlan, AppendError> {
+    // Before the window check, whose rebuild reads the log and would answer REQUEST_TIMED_OUT.
+    crate::storage::fence::check(tid, index).map_err(AppendError::Store)?;
     let mut batches: Vec<(RecordBatch, Decision)> = Vec::new();
     let Some(records) = records.filter(|r| !r.is_empty()) else {
         return Ok(PartitionPlan {
@@ -734,6 +736,16 @@ fn write_partition(
             Decision::Append(idem) => Some(idem),
             Decision::Duplicate { base_offset } => {
                 base.get_or_insert(*base_offset);
+                // If a crash left `first_offset = -1` on an ongoing transaction for this
+                // partition, stamp it from the duplicate's offset before returning success.
+                if view.is_transactional() && view.producer_id() >= 0 {
+                    crate::storage::pmeta::stamp_txn_partition(
+                        view.producer_id(),
+                        plan.tid,
+                        plan.index,
+                        *base_offset,
+                    )?;
+                }
                 continue;
             }
             Decision::DuplicateOf(j) => {
