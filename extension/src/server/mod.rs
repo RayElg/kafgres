@@ -1483,6 +1483,12 @@ fn raise_leader_epochs() -> bool {
 /// Each partition in its own subtransaction: one that fails is fenced, so its reads and
 /// appends fail, rather than keep the whole node from serving. `retry_fenced` tries again.
 fn reconcile_recovered_tails() -> bool {
+    // On the table engine, records, abort ranges, and share-group state share Postgres WAL
+    // and transactions and cannot diverge (and window_checkpoint stays 0 there).
+    if crate::storage_engine_guc() != "segment" {
+        EPOCHS_RAISED.get().store(true, Ordering::Release);
+        return true;
+    }
     use crate::storage::fence;
     let result = BackgroundWorker::transaction(|| {
         crate::dbtx::guarded(|| {

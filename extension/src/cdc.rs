@@ -31,6 +31,7 @@ fn valid_source(source: &str) -> bool {
 }
 
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_add_mapping(
     mapping_name: &str,
     source_table: &str,
@@ -118,6 +119,7 @@ fn kafgres_add_mapping(
 }
 
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_remove_mapping(mapping_name: &str) -> bool {
     let caller_oid = unsafe { pg_sys::GetUserId() };
     let caller_is_super = unsafe { pg_sys::superuser() };
@@ -1591,16 +1593,21 @@ fn render_phase(
     columns: &[(String, String)],
     changes: &str,
 ) -> Result<Option<(Target, Vec<(Option<String>, Option<String>)>)>, String> {
-    // Not dead-lettered even under 'skip': the changes are fine, and render once it is fixed.
-    let (_, owner_name, owner_is_super) = owner_role(m)?;
-    let resolved = resolve_topic(&m.topic).and_then(|t| {
-        // Checked on every render, so revoking the owner's WRITE stops the mapping as it
-        // would stop the owner's own produce.
-        match crate::acl::role_may(crate::acl::Operation::Write, &owner_name, owner_is_super, "localhost", &m.topic) {
-            Ok(true) => Ok(t),
-            Ok(false) => Err(format!("User:{owner_name} is not allowed to write topic {:?}", m.topic)),
-            Err(e) => Err(format!("could not read kafgres_acls: {e}")),
-        }
+    // Pre-upgrade ownerless mapping: not dead-lettered even under 'skip' — the
+    // changes are fine and render once a superuser assigns an owner.
+    if m.owner.is_none() {
+        return Err(owner_role(m).unwrap_err());
+    }
+    let resolved = owner_role(m).and_then(|(_, owner_name, owner_is_super)| {
+        resolve_topic(&m.topic).and_then(|t| {
+            // Checked on every render, so revoking the owner's WRITE stops the mapping as it
+            // would stop the owner's own produce.
+            match crate::acl::role_may(crate::acl::Operation::Write, &owner_name, owner_is_super, "localhost", &m.topic) {
+                Ok(true) => Ok(t),
+                Ok(false) => Err(format!("User:{owner_name} is not allowed to write topic {:?}", m.topic)),
+                Err(e) => Err(format!("could not read kafgres_acls: {e}")),
+            }
+        })
     });
     let target = match resolved {
         Ok(t) => t,
@@ -1715,7 +1722,6 @@ fn dead_letter(m: &Mapping, one: &str, err: &str) {
     }
 }
 
-/// Plain `append`, not the pending+marker path: there is no caller transaction to tie visibility to.
 /// Same murmur2 as `kafgres_produce()`, so a key lands on one partition on either write path.
 fn partition_for(target: &Target, key: Option<&str>) -> i32 {
     match key {
@@ -1724,6 +1730,7 @@ fn partition_for(target: &Target, key: Option<&str>) -> i32 {
     }
 }
 
+/// Plain `append`, not the pending+marker path: there is no caller transaction to tie visibility to.
 fn produce_rendered(target: &Target, key: Option<&str>, value: Option<&str>) -> Result<i32, String> {
     use crate::storage::RawBatch;
     use kafgres_codec::records::{build_batch, NewRecord, RecordBatch};
@@ -2141,6 +2148,7 @@ pub fn snapshot_worker() -> Result<usize, String> {
 }
 
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_snapshot_mapping(mapping_name: &str) -> bool {
     let caller_oid = unsafe { pg_sys::GetUserId() };
     let caller_is_super = unsafe { pg_sys::superuser() };

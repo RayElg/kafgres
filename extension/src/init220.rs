@@ -45,7 +45,7 @@ pub fn init_220() {
     // role's mapping or one with no owner.
     run_ddl(
         "CREATE OR REPLACE FUNCTION kafgres_cdc_mappings_enforce_owner()
-         RETURNS trigger LANGUAGE plpgsql AS $$
+         RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
          BEGIN
              IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
                  IF TG_OP = 'INSERT' THEN
@@ -83,5 +83,25 @@ pub fn init_220() {
              BEFORE INSERT OR UPDATE OR DELETE ON kafgres_cdc_mappings
              FOR EACH ROW EXECUTE FUNCTION kafgres_cdc_mappings_enforce_owner()",
         "create cdc mapping owner guard trigger",
+    );
+
+    // Pin search_path on already-installed CDC management functions (which run as the
+    // bootstrap superuser) so upgraded installations are protected even before ALTER EXTENSION UPDATE.
+    run_ddl(
+        "DO $$
+         DECLARE
+             ext_schema text;
+         BEGIN
+             SELECT n.nspname INTO ext_schema
+               FROM pg_catalog.pg_extension e
+               JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+              WHERE e.extname = 'kafgres';
+             IF ext_schema IS NOT NULL THEN
+                 EXECUTE format('ALTER FUNCTION %I.kafgres_add_mapping(text, text, text, text, text, text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
+                 EXECUTE format('ALTER FUNCTION %I.kafgres_remove_mapping(text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
+                 EXECUTE format('ALTER FUNCTION %I.kafgres_snapshot_mapping(text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
+             END IF;
+         END $$",
+        "pin search_path on cdc management functions",
     );
 }

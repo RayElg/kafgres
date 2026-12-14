@@ -118,10 +118,11 @@ UPDATE kafgres_cdc_mappings SET owner = 'cdc_admin' WHERE mapping_name = 'orders
 
 Ownership is stored by role OID (`regrole`), so `ALTER ROLE ... RENAME` keeps the mapping
 working (with `kafgres.acls_enabled` on, also update `kafgres_acls`, which matches by role
-name). Dropping the owner role leaves the mapping with a nonexistent owner, which holds the
-CDC slot under every `on_error` setting until a superuser reassigns `owner` with `UPDATE
-kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '<name>';` or removes the
-mapping.
+name). Dropping the owner role leaves the mapping with a nonexistent owner, so rendering stops
+via `on_error` (dead-lettering to `kafgres_cdc_errors` under `'skip'` so the slot keeps
+advancing, or holding the slot under `'stall'`) until a superuser reassigns `owner` with
+`UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '<name>';` or removes
+the mapping.
 
 Until then only a superuser can redefine, remove or snapshot it. Creating the CDC
 slot still requires a superuser or a role with the `REPLICATION` attribute. A role without

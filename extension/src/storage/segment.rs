@@ -3119,29 +3119,60 @@ impl LogStore for SegmentStore {
                 if data_end == 0 {
                     continue;
                 }
-                let mut pos = 0u64;
-                let mut last_epoch = None;
-                let mut header = [0u8; records::RECORD_BATCH_OVERHEAD];
-                while pos + header.len() as u64 <= data_end {
-                    if vfd.read_at(&mut header, pos)? != header.len() {
-                        break;
+                let scan_from = |start: u64| -> StoreResult<Option<i32>> {
+                    let mut pos = start;
+                    let mut last_epoch = None;
+                    let mut header = [0u8; records::RECORD_BATCH_OVERHEAD];
+                    while pos + header.len() as u64 <= data_end {
+                        if vfd.read_at(&mut header, pos)? != header.len() {
+                            break;
+                        }
+                        let Some(BatchSpan { total, .. }) = batch_span(&header, pos, data_end) else {
+                            break;
+                        };
+                        let ep = i32::from_be_bytes(
+                            header[records::PARTITION_LEADER_EPOCH_OFFSET
+                                ..records::PARTITION_LEADER_EPOCH_OFFSET + 4]
+                                .try_into()
+                                .expect("4 bytes"),
+                        );
+                        if ep >= 0 {
+                            last_epoch = Some(ep);
+                        }
+                        pos += total;
                     }
-                    let Some(BatchSpan { total, .. }) = batch_span(&header, pos, data_end) else {
-                        break;
-                    };
-                    let ep = i32::from_be_bytes(
-                        header[records::PARTITION_LEADER_EPOCH_OFFSET
-                            ..records::PARTITION_LEADER_EPOCH_OFFSET + 4]
-                            .try_into()
-                            .expect("4 bytes"),
-                    );
-                    if ep >= 0 {
-                        last_epoch = Some(ep);
+                    Ok(last_epoch)
+                };
+                // Start from the last .index entry when valid so large active segments only scan
+                // the final index interval instead of from byte 0 under shard + hints locks.
+                let hint_pos = (|| -> Option<u64> {
+                    let idx_path = data_path(&segment_path(topic, partition, *base, "index"));
+                    let index = Vfd::open(&idx_path, false).ok()?;
+                    let size = index.size().ok()?;
+                    let last = (size / INDEX_ENTRY as u64).checked_sub(1)? * INDEX_ENTRY as u64;
+                    let mut entry = [0u8; INDEX_ENTRY];
+                    if index.read_at(&mut entry, last).ok()? != INDEX_ENTRY {
+                        return None;
                     }
-                    pos += total;
+                    let rel = u32::from_be_bytes(entry[..4].try_into().ok()?) as i64;
+                    let pos = u32::from_be_bytes(entry[4..].try_into().ok()?) as u64;
+                    if pos == 0 || pos + records::RECORD_BATCH_OVERHEAD as u64 > data_end {
+                        return None;
+                    }
+                    let mut header = [0u8; records::RECORD_BATCH_OVERHEAD];
+                    if vfd.read_at(&mut header, pos).ok()? != header.len() {
+                        return None;
+                    }
+                    let span = batch_span(&header, pos, data_end)?;
+                    (span.base == *base + rel).then_some(pos)
+                })();
+                if let Some(pos) = hint_pos {
+                    if let Some(ep) = scan_from(pos)? {
+                        return Ok(Some(ep));
+                    }
                 }
-                if last_epoch.is_some() {
-                    return Ok(last_epoch);
+                if let Some(ep) = scan_from(0)? {
+                    return Ok(Some(ep));
                 }
             }
             Ok(None)

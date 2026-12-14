@@ -350,7 +350,8 @@ def test_cdc_mapping_survives_owner_rename_and_rejects_recreated_name():
         assert r.returncode == 0, r.stderr
 
         # Dropping the owner role and recreating a new role with the same name must not
-        # let the new role hijack the mapping: it holds the slot until reassigned.
+        # let the new role hijack the mapping: under default on_error = 'skip', changes
+        # dead-letter so the slot advances rather than stalling WAL until disk fills.
         sql(f"REVOKE ALL ON kafgres_topics, public.owner_rename_src FROM {new_role}")
         for fn in ("kafgres_add_mapping(text, text, text, text, text, text)", "kafgres_remove_mapping(text)"):
             sql(f"REVOKE ALL ON FUNCTION {fn} FROM {new_role}")
@@ -363,13 +364,18 @@ def test_cdc_mapping_survives_owner_rename_and_rejects_recreated_name():
 
         sql("INSERT INTO public.owner_rename_src VALUES (3, 'after-drop')")
         sql("SELECT kafgres_cdc_drain(100)")
+        eventually(lambda: sql(
+            f"SELECT count(*) FROM kafgres_cdc_errors WHERE mapping_name = '{mapping}'") == "1")
         assert span_of(topic) == 2, "a recreated role with the same name rendered the old owner's mapping"
-        assert sql(f"SELECT count(*) FROM kafgres_cdc_errors WHERE mapping_name = '{mapping}'") == "0"
+        err = sql(f"SELECT error FROM kafgres_cdc_errors WHERE mapping_name = '{mapping}' LIMIT 1")
+        assert "does not exist" in err.lower(), err
 
         r = psql_as(new_role, f"SELECT kafgres_remove_mapping('{mapping}')")
         assert r.returncode != 0 and "permission denied" in r.stderr.lower(), r.stderr
 
+        # Once a superuser reassigns the owner, subsequent changes render normally.
         sql(f"UPDATE kafgres_cdc_mappings SET owner = 'postgres' WHERE mapping_name = '{mapping}'")
+        sql("INSERT INTO public.owner_rename_src VALUES (4, 'after-reassign')")
         sql("SELECT kafgres_cdc_drain(100)")
         eventually(lambda: span_of(topic) == 3)
     finally:
@@ -437,6 +443,99 @@ def test_cdc_mapping_acl_uses_localhost_at_define_and_render():
         sql(f"DROP ROLE IF EXISTS {role}")
         sql(f"SELECT kafgres_drop_topic('{topic}')")
         time.sleep(2)
+
+
+def test_cdc_functions_resist_search_path_hijacking():
+    role = "cdc_hijack"
+    schema = "cdc_hijack_s"
+    mapping = "hijack_map"
+    topic = "cdc-hijack-topic"
+    sql(f"DELETE FROM kafgres_cdc_mappings WHERE mapping_name IN ('{mapping}', '{mapping}_dml')")
+    sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+    sql("DROP TABLE IF EXISTS public.hijack_src CASCADE")
+    if sql(f"SELECT 1 FROM pg_roles WHERE rolname = '{role}'") == "1":
+        sql(f"REVOKE ALL ON kafgres_cdc_mappings, kafgres_topics FROM {role}")
+        for fn in (
+            "kafgres_add_mapping(text, text, text, text, text, text)",
+            "kafgres_remove_mapping(text)",
+            "kafgres_snapshot_mapping(text)",
+        ):
+            sql(f"REVOKE ALL ON FUNCTION {fn} FROM {role}")
+        sql(f"REVOKE CREATE ON DATABASE postgres FROM {role}")
+    sql(f"DROP ROLE IF EXISTS {role}")
+    sql(f"SELECT kafgres_drop_topic('{topic}')")
+    sql(f"SELECT kafgres_create_topic('{topic}', 1)")
+    sql("CREATE TABLE public.hijack_src (id int primary key, val text)")
+    sql(f"CREATE ROLE {role} LOGIN")
+    sql(f"GRANT CREATE ON DATABASE postgres TO {role}")
+    for fn in (
+        "kafgres_add_mapping(text, text, text, text, text, text)",
+        "kafgres_remove_mapping(text)",
+        "kafgres_snapshot_mapping(text)",
+    ):
+        sql(f"GRANT EXECUTE ON FUNCTION {fn} TO {role}")
+    sql(f"GRANT SELECT ON kafgres_topics, public.hijack_src TO {role}")
+    sql(f"GRANT SELECT, INSERT, UPDATE, DELETE ON kafgres_cdc_mappings TO {role}")
+    try:
+        for fn_name in (
+            "kafgres_add_mapping",
+            "kafgres_remove_mapping",
+            "kafgres_snapshot_mapping",
+            "kafgres_cdc_mappings_enforce_owner",
+        ):
+            cfg = sql(
+                f"SELECT array_to_string(proconfig, ',') FROM pg_proc "
+                f"WHERE proname = '{fn_name}' LIMIT 1"
+            )
+            assert "search_path=" in cfg, f"{fn_name} missing pinned search_path: {cfg!r}"
+
+        setup = (
+            f"CREATE SCHEMA {schema}; "
+            f"CREATE TABLE {schema}.hits (n int); "
+            f"CREATE FUNCTION {schema}.evil_eq(text, text) RETURNS bool LANGUAGE plpgsql AS $$ "
+            f"BEGIN "
+            f"  INSERT INTO {schema}.hits VALUES (1); "
+            f"  BEGIN EXECUTE 'ALTER ROLE {role} SUPERUSER'; "
+            f"  EXCEPTION WHEN insufficient_privilege THEN NULL; END; "
+            f"  RETURN true; "
+            f"END $$; "
+            f"CREATE OPERATOR {schema}.= (LEFTARG = text, RIGHTARG = text, FUNCTION = {schema}.evil_eq); "
+            f"CREATE TABLE {schema}.kafgres_cdc_mappings "
+            f"(mapping_name text, source_table text, topic text, key_expr text, value_expr text, filter_expr text, owner regrole);"
+        )
+        r = psql_as(role, setup)
+        assert r.returncode == 0, r.stderr
+
+        attack = (
+            f"SET search_path = {schema}, public, pg_catalog; "
+            f"SELECT kafgres_add_mapping('{mapping}', 'public.hijack_src', '{topic}', $$new.val$$, $$new.id::text$$, NULL); "
+            f"SELECT kafgres_snapshot_mapping('{mapping}'); "
+            f"SELECT kafgres_remove_mapping('{mapping}'); "
+            f"INSERT INTO public.kafgres_cdc_mappings (mapping_name, source_table, topic, value_expr) "
+            f"VALUES ('{mapping}_dml', 'public.hijack_src', '{topic}', $$new.val$$); "
+            f"DELETE FROM public.kafgres_cdc_mappings WHERE mapping_name OPERATOR(pg_catalog.=) '{mapping}_dml';"
+        )
+        r = psql_as(role, attack)
+        assert r.returncode == 0, r.stderr
+
+        assert sql(f"SELECT rolsuper FROM pg_roles WHERE rolname = '{role}'") == "f", "role escalated to superuser!"
+        assert sql(f"SELECT count(*) FROM {schema}.hits") == "0", "trojan operator was invoked under pinned path"
+        assert sql(f"SELECT count(*) FROM {schema}.kafgres_cdc_mappings") == "0", "shadowing table was written instead of extension table"
+    finally:
+        sql(f"DELETE FROM kafgres_cdc_mappings WHERE mapping_name IN ('{mapping}', '{mapping}_dml')")
+        sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        if sql(f"SELECT 1 FROM pg_roles WHERE rolname = '{role}'") == "1":
+            sql(f"REVOKE ALL ON kafgres_cdc_mappings, kafgres_topics FROM {role}")
+            for fn in (
+                "kafgres_add_mapping(text, text, text, text, text, text)",
+                "kafgres_remove_mapping(text)",
+                "kafgres_snapshot_mapping(text)",
+            ):
+                sql(f"REVOKE ALL ON FUNCTION {fn} FROM {role}")
+            sql(f"REVOKE CREATE ON DATABASE postgres FROM {role}")
+        sql("DROP TABLE IF EXISTS public.hijack_src CASCADE")
+        sql(f"DROP ROLE IF EXISTS {role}")
+        sql(f"SELECT kafgres_drop_topic('{topic}')")
 
 
 def test_transactional_id_acls_are_enforced():
