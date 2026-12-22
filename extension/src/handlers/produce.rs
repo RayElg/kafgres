@@ -735,17 +735,12 @@ fn write_partition(
             Decision::Plain => None,
             Decision::Append(idem) => Some(idem),
             Decision::Duplicate { base_offset } => {
+                // Not the open transaction's `first_offset`: below produce v12 the epoch is
+                // the same across transactions, so this may be a batch of one already
+                // committed, which an abort would then hide. A batch of the open one was
+                // stamped with its window row, or by `rebuild_window` after a crash (which
+                // needs the partition's row: a v12+ produce that lost it is not re-registered).
                 base.get_or_insert(*base_offset);
-                // If a crash left `first_offset = -1` on an ongoing transaction for this
-                // partition, stamp it from the duplicate's offset before returning success.
-                if view.is_transactional() && view.producer_id() >= 0 {
-                    crate::storage::pmeta::stamp_txn_partition(
-                        view.producer_id(),
-                        plan.tid,
-                        plan.index,
-                        *base_offset,
-                    )?;
-                }
                 continue;
             }
             Decision::DuplicateOf(j) => {

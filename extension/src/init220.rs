@@ -100,6 +100,7 @@ pub fn init_220() {
                  EXECUTE format('ALTER FUNCTION %I.kafgres_add_mapping(text, text, text, text, text, text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
                  EXECUTE format('ALTER FUNCTION %I.kafgres_remove_mapping(text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
                  EXECUTE format('ALTER FUNCTION %I.kafgres_snapshot_mapping(text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
+                 EXECUTE format('ALTER FUNCTION %I.kafgres_cdc_create_slot() SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
              END IF;
          END $$",
         "pin search_path on cdc management functions",

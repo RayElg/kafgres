@@ -37,3 +37,5 @@ ALTER FUNCTION @extschema@.kafgres_remove_mapping(text)
     SET search_path = pg_catalog, @extschema@, pg_temp;
 ALTER FUNCTION @extschema@.kafgres_snapshot_mapping(text)
     SET search_path = pg_catalog, @extschema@, pg_temp;
+ALTER FUNCTION @extschema@.kafgres_cdc_create_slot()
+    SET search_path = pg_catalog, @extschema@, pg_temp;

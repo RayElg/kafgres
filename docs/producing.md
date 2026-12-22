@@ -100,7 +100,20 @@ to its topic as its owner: with `kafgres.acls_enabled` on, defining one needs `W
 the topic for `User:<role>` at host `localhost`, as `kafgres_produce()` does, and the worker
 checks it again at `localhost` on every render, so revoking it stops the mapping via
 `on_error`. Only a mapping's owner or a
-superuser can redefine, remove or snapshot it. Do not grant direct `INSERT`, `UPDATE`, or
+superuser can redefine, remove or snapshot it. A superuser who redefines another role's
+mapping leaves its owner in place, and the new definition is checked with that owner's
+privileges; to change the owner, `UPDATE` the `owner` column. (Redefining a mapping whose
+owner is unset or dropped makes the superuser its owner.)
+
+The owner needs `SELECT` on the whole source table, or on every one of its columns. With
+column grants, a column added later stops the mapping via `on_error` until it is granted
+too.
+
+An unqualified `source_table` is in `public`, and its case is significant. Unqualified names
+in the expressions resolve through the database's default `search_path`, not one set in the
+session that calls `kafgres_add_mapping`, so schema-qualify anything outside it.
+
+Do not grant direct `INSERT`, `UPDATE`, or
 `DELETE` on `kafgres_cdc_mappings`; `kafgres_add_mapping` and `kafgres_remove_mapping`
 manage the table on the caller's behalf.
 

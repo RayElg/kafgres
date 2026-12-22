@@ -54,14 +54,29 @@ fn kafgres_add_mapping(
         error!("kafgres: no such topic {topic:?}; create it before mapping to it");
     }
 
-    render_check(source_table, value_expr, key_expr, filter_expr);
-
-    let caller = current_role_name().unwrap_or_else(|e| error!("kafgres: {e}"));
     let caller_oid = unsafe { pg_sys::GetUserId() };
     let caller_is_super = unsafe { pg_sys::superuser() };
-    // The CDC worker renders on the server and checks "localhost" in `render_phase`, so check
-    // with the same host here rather than the defining client's address.
-    crate::acl::sql_require(crate::acl::Operation::Write, &caller, "localhost", topic);
+    let owner = {
+        let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
+        if caller_is_super {
+            // A superuser edits another role's mapping without taking it over, which would
+            // make it render as a superuser. One whose owner is unset or dropped is adopted.
+            existing_owner(mapping_name).unwrap_or(caller_oid)
+        } else {
+            refuse_unless_owner(mapping_name, caller_oid);
+            caller_oid
+        }
+    };
+
+    // Checked as the role it will render as.
+    {
+        let _as_owner = (owner != caller_oid).then(|| AsRole::enter(owner));
+        render_check(source_table, value_expr, key_expr, filter_expr);
+        // The CDC worker renders on the server and checks "localhost" in `render_phase`, so
+        // check with the same host here rather than the defining client's address.
+        let role = current_role_name().unwrap_or_else(|e| error!("kafgres: {e}"));
+        crate::acl::sql_require(crate::acl::Operation::Write, &role, "localhost", topic);
+    }
 
     // Created here, before this transaction writes, unless that would wait on a long
     // transaction. Otherwise the worker creates it once the mapping commits; not an error,
@@ -83,14 +98,12 @@ fn kafgres_add_mapping(
     }
 
     // Write under the bootstrap superuser so callers only need EXECUTE on this function
-    // (not direct DML on kafgres_cdc_mappings), while recording `caller` as the owner.
-    {
+    // (not direct DML on kafgres_cdc_mappings), while recording `owner`. The owner is matched
+    // again on the row itself: another session may have created the mapping since the check.
+    let saved = {
         let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
-        if !caller_is_super {
-            refuse_unless_owner(mapping_name, caller_oid);
-        }
-        Spi::run_with_args(
-            "INSERT INTO kafgres_cdc_mappings
+        rows_changed(
+            "INSERT INTO kafgres_cdc_mappings AS m
                     (mapping_name, source_table, topic, key_expr, value_expr, filter_expr, owner)
              VALUES ($1, $2, $3, $4, $5, $6, $7::regrole)
              ON CONFLICT (mapping_name) DO UPDATE SET
@@ -102,7 +115,10 @@ fn kafgres_add_mapping(
                 owner = EXCLUDED.owner,
                 -- A new definition renders whatever the slot replays, not only what follows it.
                 delivered_lsn = NULL,
-                delivered_seq = NULL",
+                delivered_seq = NULL
+              WHERE m.owner = $7
+                 OR ($8 AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.oid = m.owner))
+             RETURNING 1",
             &[
                 mapping_name.into(),
                 source_table.into(),
@@ -110,12 +126,43 @@ fn kafgres_add_mapping(
                 key_expr.into(),
                 value_expr.into(),
                 filter_expr.into(),
-                caller_oid.into(),
+                owner.into(),
+                caller_is_super.into(),
             ],
         )
-        .unwrap_or_else(|e| error!("kafgres: {e}"));
+    };
+    if saved == 0 {
+        refuse_changed_owner(mapping_name);
     }
     true
+}
+
+/// Runs a statement ending in `RETURNING` and counts the rows it wrote.
+fn rows_changed(sql: &str, args: &[pgrx::datum::DatumWithOid<'_>]) -> usize {
+    Spi::connect_mut(|client| client.update(sql, None, args).map(|rows| rows.len()))
+        .unwrap_or_else(|e| error!("kafgres: {e}"))
+}
+
+fn refuse_changed_owner(mapping_name: &str) -> ! {
+    pgrx::ereport!(
+        pgrx::PgLogLevel::ERROR,
+        pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+        format!(
+            "kafgres: another session created, removed or reassigned mapping {mapping_name:?} \
+             meanwhile; nothing was changed"
+        )
+    );
+    unreachable!()
+}
+
+/// The mapping's owner, if it has one whose role still exists.
+fn existing_owner(mapping_name: &str) -> Option<pg_sys::Oid> {
+    read_one::<pg_sys::Oid>(
+        "SELECT (SELECT r.oid FROM kafgres_cdc_mappings m JOIN pg_roles r ON r.oid = m.owner
+                  WHERE m.mapping_name = $1)",
+        &[mapping_name.into()],
+    )
+    .unwrap_or_else(|e| error!("kafgres: {e}"))
 }
 
 #[pg_extern]
@@ -127,9 +174,10 @@ fn kafgres_remove_mapping(mapping_name: &str) -> bool {
     if !caller_is_super {
         refuse_unless_owner(mapping_name, caller_oid);
     }
+    // The owner again: another role may have created the mapping since the check.
     Spi::run_with_args(
-        "DELETE FROM kafgres_cdc_mappings WHERE mapping_name = $1",
-        &[mapping_name.into()],
+        "DELETE FROM kafgres_cdc_mappings WHERE mapping_name = $1 AND ($2 OR owner = $3)",
+        &[mapping_name.into(), caller_is_super.into(), caller_oid.into()],
     )
     .unwrap_or_else(|e| error!("kafgres: {e}"));
     true
@@ -194,6 +242,8 @@ fn mapping_query(
         );
     }
 
+    // An unqualified source is in `public`, and case is kept, as when changes are matched to it.
+    let source = qualified(source);
     // Placeholders; the names must be in scope so the check matches what the renderer provides.
     format!(
         "SELECT ({key})::text AS k, ({value_expr})::text AS v
@@ -212,8 +262,31 @@ fn mapping_query(
 
 fn render_check(source: &str, value_expr: &str, key_expr: Option<&str>, filter_expr: Option<&str>) {
     let sql = mapping_query(source, value_expr, key_expr, filter_expr, "I", "false");
-    Spi::connect(|client| client.select(&sql, Some(1), &[]).map(|_| ()))
-        .unwrap_or_else(|e| error!("kafgres: {e}"));
+    with_default_search_path(|| {
+        Spi::connect(|client| client.select(&sql, Some(1), &[]).map(|_| ()))
+            .map_err(|e| e.to_string())
+    })
+    .unwrap_or_else(|e| error!("kafgres: {e}"));
+}
+
+/// Runs `f` under the session's default `search_path` rather than the calling function's
+/// pinned one, so unqualified names in a mapping resolve as they do in the CDC worker. Not
+/// the caller's `SET search_path`, which the worker does not have. Only for SQL that runs as
+/// the role that wrote it.
+fn with_default_search_path<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let pinned = read_one::<String>("SELECT pg_catalog.current_setting('search_path')", &[])?
+        .unwrap_or_default();
+    read_one::<String>(
+        "SELECT pg_catalog.set_config('search_path', reset_val, true)
+           FROM pg_catalog.pg_settings WHERE name = 'search_path'",
+        &[],
+    )?;
+    let out = f();
+    read_one::<String>(
+        "SELECT pg_catalog.set_config('search_path', $1, true)",
+        &[pinned.as_str().into()],
+    )?;
+    out
 }
 
 #[pg_extern]
@@ -463,6 +536,7 @@ fn running_transactions_finish(within: std::time::Duration) -> bool {
 }
 
 fn enabled_mappings_exist() -> bool {
+    let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
     read_one::<bool>(
         "SELECT EXISTS(SELECT 1 FROM kafgres_cdc_mappings WHERE enabled)",
         &[],
@@ -514,7 +588,9 @@ fn create_slot() -> Result<(), String> {
     })
     .map_err(|e| format!("could not create the CDC slot: {e}"))?;
 
-    // Positions belong to the slot they were delivered from; a new slot starts afresh.
+    // Positions belong to the slot they were delivered from; a new slot starts afresh. Every
+    // role's mappings, which only a superuser may update.
+    let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
     Spi::run("UPDATE kafgres_cdc_mappings SET delivered_lsn = NULL, delivered_seq = NULL")
         .map_err(|e| format!("could not reset CDC delivery positions: {e}"))?;
 
@@ -1456,6 +1532,11 @@ fn split_source(source: &str) -> (String, String) {
     }
 }
 
+fn qualified(source: &str) -> String {
+    let (schema, table) = split_source(source);
+    format!("{}.{}", quote_ident(&schema), quote_ident(&table))
+}
+
 fn render(
     m: &Mapping,
     columns: &[(String, String)],
@@ -1479,8 +1560,7 @@ fn render(
     );
     let (owner_oid, _, _) = owner_role(m)?;
     let qualified_source = if m.source != TRANSACTION_SOURCE {
-        let (schema, table) = split_source(&m.source);
-        Some(format!("{}.{}", quote_ident(&schema), quote_ident(&table)))
+        Some(qualified(&m.source))
     } else {
         None
     };
@@ -1498,8 +1578,17 @@ fn render(
             Spi::run("SET LOCAL statement_timeout = '30s'").map_err(|e| e.to_string())?;
             let _as_owner = AsRole::enter(owner_oid);
             if let Some(ref src) = qualified_source {
+                // The query reads the change, not the table, so Postgres checks nothing. All
+                // columns, as `render_check` needs: the change carries every one of them.
                 let has_priv = read_one::<bool>(
-                    "SELECT pg_catalog.has_table_privilege($1::regclass, 'SELECT')",
+                    "SELECT pg_catalog.has_table_privilege($1::regclass, 'SELECT')
+                         OR (pg_catalog.has_any_column_privilege($1::regclass, 'SELECT')
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM pg_catalog.pg_attribute a
+                                  WHERE a.attrelid = $1::regclass AND a.attnum > 0
+                                    AND NOT a.attisdropped
+                                    AND NOT pg_catalog.has_column_privilege(
+                                            $1::regclass, a.attnum, 'SELECT')))",
                     &[ServerText(src).into()],
                 )?
                 .unwrap_or(false);
@@ -1770,6 +1859,7 @@ fn produce_rendered(target: &Target, key: Option<&str>, value: Option<&str>) -> 
 
 /// Call as the first statement of a transaction: slot creation is refused in one that has written.
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_cdc_create_slot() -> bool {
     match ensure_slot() {
         Ok(created) => created,
@@ -1903,8 +1993,7 @@ fn primary_key_of(source: &str) -> Result<Vec<(String, String)>, String> {
              reconstructable from anything this broker keeps"
         ));
     }
-    let (schema, table) = split_source(source);
-    let qualified = format!("{}.{}", quote_ident(&schema), quote_ident(&table));
+    let qualified = qualified(source);
     let cols: Vec<(String, String)> = Spi::connect(|client| {
         let rows = client.select(
             "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod)
@@ -1935,8 +2024,7 @@ fn primary_key_of(source: &str) -> Result<Vec<(String, String)>, String> {
 }
 
 fn shape_of(source: &str) -> Result<Vec<(String, String)>, String> {
-    let (schema, table) = split_source(source);
-    let qualified = format!("{}.{}", quote_ident(&schema), quote_ident(&table));
+    let qualified = qualified(source);
     Spi::connect(|client| {
         let rows = client.select(
             "SELECT attname::text, format_type(atttypid, atttypmod)
@@ -1965,8 +2053,7 @@ fn snapshot_page(
     cursor: Option<&str>,
     limit: i32,
 ) -> Result<(String, Option<String>, i64), String> {
-    let (schema, table) = split_source(source);
-    let qualified = format!("{}.{}", quote_ident(&schema), quote_ident(&table));
+    let qualified = qualified(source);
 
     let order: Vec<String> = pk.iter().map(|(n, _)| quote_ident(n)).collect();
     let order_asc = order.join(", ");
@@ -2161,14 +2248,17 @@ fn kafgres_snapshot_mapping(mapping_name: &str) -> bool {
     }
     primary_key_of(&m.source).unwrap_or_else(|e| error!("kafgres: {e}"));
 
-    Spi::run_with_args(
+    let marked = rows_changed(
         "UPDATE kafgres_cdc_mappings
             SET snapshot = 'pending', snapshot_cursor = NULL, snapshot_rows = 0,
                 snapshot_started_at = NULL, snapshot_finished_at = NULL
-          WHERE mapping_name = $1",
-        &[mapping_name.into()],
-    )
-    .unwrap_or_else(|e| error!("kafgres: {e}"));
+          WHERE mapping_name = $1 AND ($2 OR owner = $3)
+         RETURNING 1",
+        &[mapping_name.into(), caller_is_super.into(), caller_oid.into()],
+    );
+    if marked == 0 {
+        refuse_changed_owner(mapping_name);
+    }
     true
 }
 
