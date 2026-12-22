@@ -3404,8 +3404,10 @@ mod tests {
             .topic_id;
         let mut store = crate::storage::open();
         store.append(topic, 0, raw(b"kept"), None).expect("append failed");
+        // Not a fixed number: a rolled-back test frees its topic id but leaves its log.
+        let end = store.high_watermark(topic, 0).expect("log end");
         assert!(store.truncate_to(topic, 0, 0).is_err());
-        assert_eq!(store.high_watermark(topic, 0).expect("log end"), 1);
+        assert_eq!(store.high_watermark(topic, 0).expect("log end"), end);
     }
 
     #[pg_test]
