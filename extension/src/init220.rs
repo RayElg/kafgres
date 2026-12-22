@@ -40,6 +40,24 @@ pub fn init_220() {
         "default new cdc mappings to their creator",
     );
 
+    run_ddl(
+        "DO $$
+         BEGIN
+             IF NOT EXISTS (
+                 SELECT 1 FROM pg_catalog.pg_constraint
+                  WHERE conrelid = 'kafgres_cdc_mappings'::regclass
+                    AND conname = 'kafgres_cdc_mappings_snapshot_check'
+                    AND pg_catalog.pg_get_constraintdef(oid) LIKE '%failed%'
+             ) THEN
+                 ALTER TABLE kafgres_cdc_mappings
+                     DROP CONSTRAINT IF EXISTS kafgres_cdc_mappings_snapshot_check,
+                     ADD CONSTRAINT kafgres_cdc_mappings_snapshot_check
+                         CHECK (snapshot IN ('none', 'pending', 'running', 'done', 'failed'));
+             END IF;
+         END $$",
+        "allow a failed cdc snapshot",
+    );
+
     // Defence in depth: even if an operator grants direct DML on kafgres_cdc_mappings, a
     // non-superuser cannot claim another role's ownership, nor change or delete another
     // role's mapping or one with no owner.

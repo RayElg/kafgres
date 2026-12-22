@@ -36,8 +36,9 @@ Before the transaction commits, the partitions it produced to are fsynced, whate
 `kafgres.fsync_before_ack` says, so a commit that survives a power cut keeps its record.
 That costs one fsync per partition per transaction; if it fails, the transaction fails.
 A transaction that produced cannot be prepared (`PREPARE TRANSACTION`), since the fsync
-would not precede its commit. Right after a server start or crash, a call waits up to
-30 seconds for the broker to recover the log and take its new leader epoch, then fails.
+would not precede its commit; on the segment engine neither can one that dropped a topic.
+Right after a server start or crash, a call waits up to 30 seconds for the broker to
+recover the log and take its new leader epoch, then fails.
 
 Mechanically, `kafgres_produce()` appends the payload to the log and writes a commit
 marker row inside the caller's transaction. Visibility to `read_committed` consumers is
@@ -330,6 +331,8 @@ slot replays are rendered by the new definition rather than skipped.
 Per mapping, `on_error` decides what happens when rendering fails:
 
 - `'skip'` (default) writes the change to `kafgres_cdc_errors` and continues.
+  Changes captured before their table was renamed or dropped still render;
+  a dropped table's grants are gone with it, so a revoke just before the drop no longer applies.
 - `'stall'` holds the slot just before the failed change's transaction, so nothing is
   lost and the changes replay once the mapping is fixed. Stalling pins WAL, and pinned
   WAL fills the disk, so it is the choice for pipelines where every event matters, not
@@ -338,6 +341,12 @@ Per mapping, `on_error` decides what happens when rendering fails:
 `on_error` governs permanent failures, such as a bad expression or a missing topic.
 Transient errors (deadlock, lock timeout) stop that mapping for the drain and replay
 whatever `on_error` says.
+
+A snapshot that cannot be read (the owner lost `SELECT`, or the table or its primary key is
+gone) follows `on_error` too. Under `'skip'` it is abandoned: `kafgres_cdc_snapshots()` shows
+it as `failed`, `kafgres_cdc_errors` says why, and `kafgres_snapshot_mapping` starts it again
+from the first row. Under `'stall'`, and after any other snapshot failure, it is retried, and
+until it proceeds its mapping is stopped as below.
 
 A stopped mapping holds the slot only for itself. Each mapping records the last change it
 delivered, the other mappings carry on through the batch, and when the stopped one

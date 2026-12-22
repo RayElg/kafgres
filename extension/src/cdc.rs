@@ -796,6 +796,9 @@ struct Head<'a> {
     schema: Option<std::borrow::Cow<'a, str>>,
     #[serde(default, borrow)]
     table: Option<std::borrow::Cow<'a, str>>,
+    /// Still names the table after a rename.
+    #[serde(default)]
+    relid: Option<u32>,
     /// Kept as text: runs compare shapes by it, and only a rendered run parses it.
     #[serde(default, borrow)]
     cols: Option<&'a serde_json::value::RawValue>,
@@ -830,9 +833,11 @@ struct Txn {
     tables: std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
 }
 
-/// One mapping's changes being collected into a chunk: consecutive, one shape, bounded bytes.
+/// One mapping's changes being collected into a chunk: consecutive, one table and shape,
+/// bounded bytes.
 struct Run {
     cols: String,
+    relid: Option<u32>,
     body: String,
     hold: Option<u64>,
     last: Pos,
@@ -920,14 +925,21 @@ struct Drain<'a> {
 }
 
 impl Drain<'_> {
-    fn offer(&mut self, lane: usize, pos: Pos, hold: Option<u64>, cols: &str, element: &str) {
+    fn offer(
+        &mut self,
+        lane: usize,
+        pos: Pos,
+        hold: Option<u64>,
+        (relid, cols): (Option<u32>, &str),
+        element: &str,
+    ) {
         let l = &self.lanes[lane];
         if l.stopped.is_some() || l.delivered.is_some_and(|d| pos <= d) {
             return;
         }
         // I1: rows arrive in commit order and runs flush in that order. A shape change closes
         // the run for good, since a recurring shape must not merge two runs apart in time.
-        if l.run.as_ref().is_some_and(|r| r.cols != cols) {
+        if l.run.as_ref().is_some_and(|r| r.cols != cols || r.relid != relid) {
             self.flush(lane);
         }
         while self.buffered > 0 && self.buffered + element.len() + 2 > self.chunk_bytes {
@@ -944,6 +956,7 @@ impl Drain<'_> {
         }
         let run = self.lanes[lane].run.get_or_insert_with(|| Run {
             cols: cols.to_string(),
+            relid,
             body: String::from("["),
             hold,
             last: pos,
@@ -997,14 +1010,14 @@ impl Drain<'_> {
         };
 
         let mut failed: Option<(Option<u64>, String)> = None;
-        match self.produce(lane, &cols, &format!("{}]", run.body), run.last) {
+        match self.produce(lane, (run.relid, &cols[..]), &format!("{}]", run.body), run.last) {
             Ok(()) => {}
             // Nothing was appended, so retry one transaction at a time and hold the slot at
             // the one that fails.
             Err(Failed::Render(e)) if m.on_error == "stall" && run.ends.len() > 1 => {
                 failed = Some((run.hold, e));
                 for (hold, last, body) in transactions(&run) {
-                    match self.produce(lane, &cols, &body, last) {
+                    match self.produce(lane, (run.relid, &cols[..]), &body, last) {
                         Ok(()) => failed = None,
                         Err(f) => {
                             failed = Some((hold, f.message()));
@@ -1023,10 +1036,16 @@ impl Drain<'_> {
     }
 
     /// Render and append one run; on success `last` becomes the lane's delivered position.
-    fn produce(&mut self, lane: usize, cols: &[(String, String)], body: &str, last: Pos) -> Result<(), Failed> {
+    fn produce(
+        &mut self,
+        lane: usize,
+        (relid, cols): (Option<u32>, &[(String, String)]),
+        body: &str,
+        last: Pos,
+    ) -> Result<(), Failed> {
         let m = self.lanes[lane].m;
         let mode = self.mode;
-        let (n, partitions) = step(mode, || render_and_produce(m, cols, body)).map_err(Failed::Render)?;
+        let (n, partitions) = step(mode, || render_and_produce(m, relid, cols, body)).map_err(Failed::Render)?;
         self.produced += n;
         // Recorded now (even with nothing appended, to avoid a second dead letter), so a
         // failure later in the peek does not replay it.
@@ -1233,7 +1252,17 @@ fn stream<'a>(
         buffered: 0,
         lanes: mappings
             .iter()
-            .map(|m| Lane { m, delivered: m.delivered, moved: false, run: None, stopped: None })
+            .map(|m| Lane {
+                m,
+                delivered: m.delivered,
+                moved: false,
+                run: None,
+                // The worker drains past a snapshot only when it cannot proceed; its own
+                // changes wait for it.
+                stopped: (mode == Mode::Worker && m.snapshotting).then(|| {
+                    (None, format!("mapping {:?} holds the CDC slot until its snapshot can run", m.name))
+                }),
+            })
             .collect(),
         appended: Default::default(),
         produced: 0,
@@ -1275,7 +1304,7 @@ fn stream<'a>(
                     if let Some(t) = txn.take().filter(|t| t.events > 0) {
                         let element = summary_element(&t);
                         for &lane in &summary_lanes {
-                            d.offer(lane, (t.end, SUMMARY_SEQ), t.prev, "[]", &element);
+                            d.offer(lane, (t.end, SUMMARY_SEQ), t.prev, (None, "[]"), &element);
                         }
                     }
                     last_end = Some(lsn);
@@ -1294,7 +1323,7 @@ fn stream<'a>(
                         let cols = head.cols.map_or("[]", |c| c.get());
                         let element = format!(r#"{{"lsn":"{lsn_text}","ch":{data}}}"#);
                         for &lane in lanes {
-                            d.offer(lane, pos, hold, cols, &element);
+                            d.offer(lane, pos, hold, (head.relid, cols), &element);
                         }
                     }
                     if !summary_lanes.is_empty() {
@@ -1412,6 +1441,8 @@ struct Mapping {
     owner: Option<pg_sys::Oid>,
     /// The last change this mapping rendered, so a replay held for another mapping skips it.
     delivered: Option<Pos>,
+    /// A snapshot is pending or running.
+    snapshotting: bool,
 }
 
 fn same_definitions(a: &[Mapping], b: &[Mapping]) -> bool {
@@ -1498,7 +1529,8 @@ fn load_mappings() -> Result<Vec<Mapping>, String> {
     Spi::connect(|client| {
         let rows = client.select(
             "SELECT mapping_name, source_table, topic, value_expr, key_expr, filter_expr,
-                    on_error, owner::oid, delivered_lsn::text, delivered_seq
+                    on_error, owner::oid, delivered_lsn::text, delivered_seq,
+                    snapshot IN ('pending', 'running')
                FROM kafgres_cdc_mappings WHERE enabled ORDER BY mapping_name",
             None,
             &[],
@@ -1518,6 +1550,7 @@ fn load_mappings() -> Result<Vec<Mapping>, String> {
                     (Some(lsn), Some(seq)) => parse_lsn(&lsn).map(|end| (end, seq)),
                     _ => None,
                 },
+                snapshotting: r.get::<bool>(11)?.unwrap_or(false),
             });
         }
         Ok::<_, pgrx::spi::Error>(out)
@@ -1537,8 +1570,27 @@ fn qualified(source: &str) -> String {
     format!("{}.{}", quote_ident(&schema), quote_ident(&table))
 }
 
+/// Whether `role` may read every column of a table, by a grant on it or on each column;
+/// `None` when the table no longer exists.
+fn may_select(role: pg_sys::Oid, relid: pg_sys::Oid) -> Result<Option<bool>, String> {
+    read_one::<bool>(
+        "SELECT pg_catalog.has_table_privilege($1::oid, $2::oid, 'SELECT')
+             OR (pg_catalog.has_any_column_privilege($1::oid, $2::oid, 'SELECT')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_attribute a
+                      WHERE a.attrelid = $2::oid AND a.attnum > 0
+                        AND NOT a.attisdropped
+                        AND NOT pg_catalog.has_column_privilege(
+                                $1::oid, $2::oid, a.attnum, 'SELECT')))",
+        &[role.into(), relid.into()],
+    )
+}
+
+/// `relid` is the changes' table. `None` for a snapshot page, which was read as the owner,
+/// and for transaction summaries, which have no table.
 fn render(
     m: &Mapping,
+    relid: Option<u32>,
     columns: &[(String, String)],
     changes: &str,
 ) -> Result<Vec<(Option<String>, Option<String>)>, String> {
@@ -1559,11 +1611,6 @@ fn render(
         m.filter_expr.as_deref(),
     );
     let (owner_oid, _, _) = owner_role(m)?;
-    let qualified_source = if m.source != TRANSACTION_SOURCE {
-        Some(qualified(&m.source))
-    } else {
-        None
-    };
 
     // Save/restore user & security context around `atomically` because a Postgres ERROR
     // longjmp inside the savepoint skips Rust Drop and subtransaction rollback does not
@@ -1577,22 +1624,12 @@ fn render(
         || {
             Spi::run("SET LOCAL statement_timeout = '30s'").map_err(|e| e.to_string())?;
             let _as_owner = AsRole::enter(owner_oid);
-            if let Some(ref src) = qualified_source {
-                // The query reads the change, not the table, so Postgres checks nothing. All
-                // columns, as `render_check` needs: the change carries every one of them.
-                let has_priv = read_one::<bool>(
-                    "SELECT pg_catalog.has_table_privilege($1::regclass, 'SELECT')
-                         OR (pg_catalog.has_any_column_privilege($1::regclass, 'SELECT')
-                             AND NOT EXISTS (
-                                 SELECT 1 FROM pg_catalog.pg_attribute a
-                                  WHERE a.attrelid = $1::regclass AND a.attnum > 0
-                                    AND NOT a.attisdropped
-                                    AND NOT pg_catalog.has_column_privilege(
-                                            $1::regclass, a.attnum, 'SELECT')))",
-                    &[ServerText(src).into()],
-                )?
-                .unwrap_or(false);
-                if !has_priv {
+            // The query reads the change, not the table, so Postgres checks nothing. All
+            // columns, as `render_check` needs: the change carries every one of them. By OID,
+            // since a change outlives its table's name; a dropped table has no grants left to
+            // check, and holding back its last changes would lose them.
+            if let Some(relid) = relid {
+                if may_select(owner_oid, relid.into())? == Some(false) {
                     return Err(format!("permission denied for table {}", m.source));
                 }
             }
@@ -1633,10 +1670,11 @@ fn render(
 /// Render all, then append all: an append holds its partition lock until commit and must not span renders.
 fn render_and_produce(
     m: &Mapping,
+    relid: Option<u32>,
     columns: &[(String, String)],
     changes: &str,
 ) -> Result<(usize, Appended), String> {
-    let Some((target, rendered)) = render_phase(m, columns, changes)? else {
+    let Some((target, rendered)) = render_phase(m, relid, columns, changes)? else {
         return Ok((0, Appended::new()));
     };
 
@@ -1679,6 +1717,7 @@ fn render_and_produce(
 /// Render without appending; `None` means the changes were dead-lettered and the drain carries on.
 fn render_phase(
     m: &Mapping,
+    relid: Option<u32>,
     columns: &[(String, String)],
     changes: &str,
 ) -> Result<Option<(Target, Vec<(Option<String>, Option<String>)>)>, String> {
@@ -1712,7 +1751,7 @@ fn render_phase(
         }
     };
 
-    let rendered = match render(m, columns, changes) {
+    let rendered = match render(m, relid, columns, changes) {
         Ok(rendered) => rendered,
         // One set-based query cannot say which change raised; retry one at a time to divert only the offender.
         Err(batch_err) => {
@@ -1722,7 +1761,7 @@ fn render_phase(
             let mut out: Vec<(Option<String>, Option<String>)> = Vec::new();
             let mut held = 0usize;
             for one in split_changes(changes)? {
-                match render(m, columns, &one) {
+                match render(m, relid, columns, &one) {
                     Ok(rows) => {
                         held += rows
                             .iter()
@@ -2123,9 +2162,61 @@ fn snapshot_page(
     .map_err(|e| e.to_string())
 }
 
-fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<bool, String> {
+enum Step {
+    More,
+    Done,
+    /// The mapping skips errors, and its snapshot cannot be read; why.
+    Abandoned(String),
+}
+
+/// Why a snapshot cannot run until someone steps in, as opposed to a failure worth retrying.
+/// A mapping with no owner yet is not refused: it waits for one, whatever its `on_error`.
+fn snapshot_refused(m: &Mapping) -> Result<Option<String>, String> {
+    let Some(owner) = m.owner else {
+        return Ok(None);
+    };
+    if let Err(e) = owner_role(m) {
+        return Ok(Some(e));
+    }
+    let table = qualified(&m.source);
+    let Some(relid) = read_one::<pg_sys::Oid>(
+        "SELECT pg_catalog.to_regclass($1)::oid",
+        &[ServerText(&table).into()],
+    )?
+    else {
+        return Ok(Some(format!("table {} does not exist", m.source)));
+    };
+    let schema_usable = read_one::<bool>(
+        "SELECT pg_catalog.has_schema_privilege($1::oid, relnamespace, 'USAGE')
+           FROM pg_catalog.pg_class WHERE oid = $2::oid",
+        &[owner.into(), relid.into()],
+    )?;
+    if schema_usable == Some(false) || may_select(owner, relid)? == Some(false) {
+        return Ok(Some(format!("permission denied for table {}", m.source)));
+    }
+    Ok(primary_key_of(&m.source).err())
+}
+
+fn abandon_snapshot(m: &Mapping, why: &str) -> Result<(), String> {
+    dead_letter(m, r#"[{"lsn":"0/0","ch":{"op":"R"}}]"#, &format!("snapshot abandoned: {why}"));
+    Spi::run_with_args(
+        "UPDATE kafgres_cdc_mappings SET snapshot = 'failed', snapshot_finished_at = now()
+          WHERE mapping_name = $1",
+        &[ServerText(&m.name).into()],
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<Step, String> {
     let m = load_mapping(&st.name)?
         .ok_or_else(|| format!("mapping {:?} disappeared mid-snapshot", st.name))?;
+    if let Some(why) = snapshot_refused(&m)? {
+        if m.on_error == "stall" {
+            return Err(why);
+        }
+        abandon_snapshot(&m, &why)?;
+        return Ok(Step::Abandoned(why));
+    }
     let (owner_oid, _, _) = owner_role(&m)?;
     let pk = primary_key_of(&st.source)?;
     let shape = shape_of(&st.source)?;
@@ -2142,7 +2233,7 @@ fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<bool, String> {
     unsafe { pg_sys::SetUserIdAndSecContext(saved_user, saved_ctx) };
     let (changes, last, n) = page?;
 
-    let appended = if n > 0 { render_and_produce(&m, &shape, &changes)?.1 } else { Appended::new() };
+    let appended = if n > 0 { render_and_produce(&m, None, &shape, &changes)?.1 } else { Appended::new() };
 
     // Short page means end of table: a full page ending at the last row looks like one with more behind it.
     let done = n < limit as i64;
@@ -2163,7 +2254,7 @@ fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<bool, String> {
                 &[ServerText(&st.name).into(), last.as_deref().map(ServerText).into(), done.into(), n.into()],
             )
             .map_err(|e| e.to_string())?;
-            Ok(done)
+            Ok(if done { Step::Done } else { Step::More })
         },
     )
 }
@@ -2187,6 +2278,7 @@ fn load_mapping(name: &str) -> Result<Option<Mapping>, String> {
                 on_error: utf8(r.get::<Utf8Text>(7)?).unwrap_or_else(|| "skip".into()),
                 owner: r.get::<pg_sys::Oid>(8)?,
                 delivered: None,
+                snapshotting: false,
             }));
         }
         Ok(None)
@@ -2194,7 +2286,7 @@ fn load_mapping(name: &str) -> Result<Option<Mapping>, String> {
     .map_err(|e| e.to_string())
 }
 
-/// The drain is held while a snapshot runs, so a change cannot land before that key's older snapshot row.
+/// The drain is held while a snapshot makes progress, so a change cannot land before that key's older snapshot row.
 pub fn snapshot_outstanding() -> bool {
     Spi::get_one::<i64>(
         "SELECT (SELECT count(*) FROM kafgres_cdc_mappings
@@ -2206,32 +2298,35 @@ pub fn snapshot_outstanding() -> bool {
         > 0
 }
 
-pub fn snapshot_worker() -> Result<usize, String> {
+/// One step of the first snapshot that can take one. False when none can, and the drain may
+/// run: it holds back only the mappings still waiting for theirs.
+pub fn snapshot_worker() -> Result<bool, String> {
     use pgrx::bgworkers::BackgroundWorker;
 
     let pending = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
         crate::dbtx::atomically(pending_snapshots, |caught| caught.to_string())
     }))?;
-    let Some(st) = pending.into_iter().next() else {
-        return Ok(0);
-    };
-
     let limit = snapshot_batch_rows();
-    let name = st.name.clone();
-    let done = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
-        crate::dbtx::atomically(|| snapshot_step(&st, limit), |caught| caught.to_string())
-    }));
-    match done {
-        Ok(true) => {
-            log!("kafgres: CDC snapshot of mapping {name:?} complete");
-            Ok(1)
+    for st in pending {
+        let name = st.name.clone();
+        let stepped = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
+            crate::dbtx::atomically(|| snapshot_step(&st, limit), |caught| caught.to_string())
+        }));
+        match stepped {
+            Ok(Step::Done) => log!("kafgres: CDC snapshot of mapping {name:?} complete"),
+            Ok(Step::More) => {}
+            Ok(Step::Abandoned(why)) => log!(
+                "kafgres: WARNING: CDC snapshot of mapping {name:?} abandoned: {why}. Once that \
+                 is fixed, start it again with kafgres_snapshot_mapping()"
+            ),
+            Err(e) => {
+                log!("kafgres: CDC snapshot of mapping {name:?} paused: {e}");
+                continue;
+            }
         }
-        Ok(false) => Ok(1),
-        Err(e) => {
-            log!("kafgres: CDC snapshot of mapping {name:?} paused: {e}");
-            Err(e)
-        }
+        return Ok(true);
     }
+    Ok(false)
 }
 
 #[pg_extern]
@@ -2318,7 +2413,7 @@ fn kafgres_cdc_snapshot(max_batches: default!(i32, 10_000)) -> i64 {
         .ok()
         .flatten()
         .unwrap_or(0);
-        let done = snapshot_step(&st, limit).unwrap_or_else(|e| error!("kafgres: {e}"));
+        let step = snapshot_step(&st, limit).unwrap_or_else(|e| error!("kafgres: {e}"));
         let after = Spi::get_one_with_args::<i64>(
             "SELECT (SELECT snapshot_rows FROM kafgres_cdc_mappings WHERE mapping_name = $1)",
             &[ServerText(&st.name).into()],
@@ -2327,8 +2422,13 @@ fn kafgres_cdc_snapshot(max_batches: default!(i32, 10_000)) -> i64 {
         .flatten()
         .unwrap_or(0);
         total += after - before;
-        if done {
-            break;
+        match step {
+            Step::More => {}
+            Step::Done => break,
+            Step::Abandoned(why) => {
+                warning!("kafgres: snapshot of mapping {:?} abandoned: {why}", st.name);
+                break;
+            }
         }
     }
     total
@@ -2390,7 +2490,7 @@ mod tests {
     }
 
     fn run_of(body: &str, ends: Vec<(Pos, Option<u64>, usize)>) -> Run {
-        Run { cols: "[]".into(), body: body.into(), hold: None, last: ends.last().unwrap().0, ends }
+        Run { cols: "[]".into(), relid: None, body: body.into(), hold: None, last: ends.last().unwrap().0, ends }
     }
 
     #[test]
@@ -2418,12 +2518,13 @@ mod tests {
     #[test]
     fn a_plugin_row_yields_its_routing_fields() {
         let h: Head = serde_json::from_str(
-            r#"{"v":3,"op":"U","xid":7,"ts":5,"schema":"public","table":"t\"x",
+            r#"{"v":3,"op":"U","xid":7,"ts":5,"schema":"public","table":"t\"x","relid":16400,
                 "cols":[["id","integer"],["b","text"]],"new":{"id":"1"},"old":null}"#,
         )
         .unwrap();
         assert_eq!(h.op, "U");
         assert_eq!(h.table.as_deref(), Some("t\"x"));
+        assert_eq!(h.relid, Some(16400));
         let cols: Vec<(String, String)> = serde_json::from_str(h.cols.unwrap().get()).unwrap();
         assert_eq!(cols[1], ("b".to_string(), "text".to_string()));
         let b: Head = serde_json::from_str(r#"{"v":2,"op":"B","xid":7,"end":4294967296}"#).unwrap();

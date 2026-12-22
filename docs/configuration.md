@@ -14,7 +14,7 @@ restart does.
 
 | Setting | Reload | Default | Description |
 |---|---|---|---|
-| `kafgres.database` | reload | `postgres` | Database the kafgres background workers (broker, CDC, archiver, follower) connect to. Changing it requires an instance restart. |
+| `kafgres.database` | reload | `postgres` | Database the kafgres background workers (broker, CDC, archiver, follower) connect to. Changing it requires an instance restart. Topics live in one database: started against another, the broker serves none of them, keeps their files and logs a warning. |
 | `kafgres.port` | reload | `9092` | TCP port the Kafka listener binds. Changing it requires a broker worker restart. |
 | `kafgres.bind_host` | reload | `0.0.0.0` | Address the Kafka listener binds. Changing it requires a broker worker restart. |
 | `kafgres.advertised_host` | reload | `localhost` | Host clients are told to connect to, the `advertised.listeners` equivalent. |

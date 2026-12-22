@@ -185,6 +185,7 @@ pub fn reconcile_epoch(
     &mut self,
     store: &mut dyn crate::storage::LogStore,
     want: &[(crate::storage::TopicId, String, i32, i64, i32)],
+    still_following: &impl Fn() -> Result<(), String>,
 ) -> Result<i64, String> {
     let mut topics: Vec<OffsetForLeaderTopic> = Vec::new();
     for (_topic_id, name, partition, _, epoch) in want {
@@ -234,6 +235,7 @@ pub fn reconcile_epoch(
                 .high_watermark(*topic_id, part.partition)
                 .map_err(|e| format!("replication: {e}"))?;
             if part.end_offset < ours {
+                still_following()?;
                 truncated += store
                     .truncate_to(*topic_id, part.partition, part.end_offset)
                     .map_err(|e| format!("replication: {e}"))?;
@@ -471,7 +473,7 @@ fn with_current_ends(store: &mut dyn crate::storage::LogStore, want: Want) -> Wa
 impl Follower {
     /// One round: reconcile epochs if this connection has not yet, then pull until the
     /// leader answers a Fetch with nothing or `ROUND_BUDGET` is spent. `still_following`
-    /// is consulted between fetches so a promotion ends the round at once. Returns the
+    /// is consulted before each truncation and between fetches so a promotion ends the round at once. Returns the
     /// number of batches applied; any error has already dropped the connection.
     ///
     /// The partition list is read in its own short transaction; the pulling is not in
@@ -506,7 +508,7 @@ impl Follower {
             .collect();
         if !unreconciled.is_empty() {
             self.socket()?;
-            let cut = self.reconcile_epoch(&mut *store, &unreconciled)?;
+            let cut = self.reconcile_epoch(&mut *store, &unreconciled, &still_following)?;
             self.reconciled
                 .extend(unreconciled.iter().map(|(id, _, part, _, _)| (*id, *part)));
             if cut > 0 {

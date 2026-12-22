@@ -202,8 +202,9 @@ runs.
   Until then the CDC slot does not advance and Postgres retains WAL until the disk fills
   ([docs/producing.md](docs/producing.md#who-may-produce)).
 - **From 0.3.x, on the segment engine:** sealed segments with trailing partial bytes left by a
-  pre-upgrade write failure (`ENOSPC`/`EIO`) or stale index entries now fail reads with
-  `CORRUPT_MESSAGE` (and take the partition offline at startup if within the recovery tail);
+  pre-upgrade write failure (`ENOSPC`/`EIO`) or stale index entries now fail
+  reads that reach the damage with `CORRUPT_MESSAGE` (and take the partition offline at
+  startup if within the recovery tail);
   failed appends now truncate cleanly so new segments are unaffected.
 - **From 0.3.0:** transaction markers written before 0.3.1 have no
   `EndTransactionMarker` value, which Sarama cannot decode. They stay until

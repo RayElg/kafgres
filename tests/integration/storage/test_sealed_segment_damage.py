@@ -96,6 +96,28 @@ def test_a_sealed_segment_cut_short_is_an_error(topic, past_boundary):
         sql(f"SELECT count(*) FROM kafgres_read('{topic}', 0)")
 
 
+def test_good_batches_before_a_damaged_one_are_served(topic):
+    """The error belongs to the fetch that starts at the damage, not to one that already has
+    good batches to return."""
+    stem, entries = first_sealed(topic)
+    good, pos = entries[1]
+    sh(f"printf '\\177' | dd of={stem}.log bs=1 seek={pos + 8} conv=notrunc status=none")
+    got, err = kafka_values(topic, good)
+    assert got == [value(i) for i in range(good)], err
+    with pytest.raises(RuntimeError):
+        sql(f"SELECT count(*) FROM kafgres_read('{topic}', 0, {good})")
+
+
+def test_a_misaligned_index_does_not_condemn_a_healthy_segment(topic):
+    """A partial index write left one byte after the first entry, and whole entries after
+    them: the log itself has lost nothing."""
+    stem, _ = first_sealed(topic)
+    sh(f"cp {stem}.index /tmp/ix && head -c 8 /tmp/ix > {stem}.index && "
+       f"printf 'a' >> {stem}.index && tail -c +9 /tmp/ix >> {stem}.index && rm /tmp/ix")
+    assert int(sh(f"stat -c %s {stem}.index").stdout) % 8 == 1
+    assert sql(f"SELECT count(*) FROM kafgres_read('{topic}', 0)") == str(BATCHES)
+
+
 def wait_ready(timeout_s=120):
     deadline = time.time() + timeout_s
     while time.time() < deadline:
