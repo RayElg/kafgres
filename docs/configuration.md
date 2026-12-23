@@ -14,7 +14,7 @@ restart does.
 
 | Setting | Reload | Default | Description |
 |---|---|---|---|
-| `kafgres.database` | reload | `postgres` | Database the kafgres background workers (broker, CDC, archiver, follower) connect to. Changing it requires an instance restart. Topics live in one database: started against another, the broker serves none of them, keeps their files and logs a warning. |
+| `kafgres.database` | reload | `postgres` | Database the kafgres background workers (broker, CDC, archiver, follower) connect to. Changing it requires an instance restart. Topics live in one database: started against another, the broker serves none of them, keeps their files and logs a warning. One log directory serves one database: creating a topic whose directory already exists and is not recorded as that database's fails, and a database never writes or deletes files recorded as another's. The broker records its topics' files when it starts, so start it against the original once before copying a database that came from an earlier version or through pg_upgrade. After dropping the original of a copy, restart to let the copy take its files over; do that only if the original served nothing after the copy was made, since the copy's catalog knows nothing of what it wrote later. |
 | `kafgres.port` | reload | `9092` | TCP port the Kafka listener binds. Changing it requires a broker worker restart. |
 | `kafgres.bind_host` | reload | `0.0.0.0` | Address the Kafka listener binds. Changing it requires a broker worker restart. |
 | `kafgres.advertised_host` | reload | `localhost` | Host clients are told to connect to, the `advertised.listeners` equivalent. |

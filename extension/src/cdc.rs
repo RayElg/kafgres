@@ -262,30 +262,48 @@ fn mapping_query(
 
 fn render_check(source: &str, value_expr: &str, key_expr: Option<&str>, filter_expr: Option<&str>) {
     let sql = mapping_query(source, value_expr, key_expr, filter_expr, "I", "false");
-    with_default_search_path(|| {
+    with_worker_search_path(|| {
         Spi::connect(|client| client.select(&sql, Some(1), &[]).map(|_| ()))
             .map_err(|e| e.to_string())
     })
     .unwrap_or_else(|e| error!("kafgres: {e}"));
 }
 
-/// Runs `f` under the session's default `search_path` rather than the calling function's
-/// pinned one, so unqualified names in a mapping resolve as they do in the CDC worker. Not
-/// the caller's `SET search_path`, which the worker does not have. Only for SQL that runs as
-/// the role that wrote it.
-fn with_default_search_path<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+/// The `search_path` a background worker starts with: the bootstrap superuser's in this
+/// database. Not this session's default, which may come from its own role or connection.
+fn worker_search_path() -> Result<String, String> {
+    // `pg_file_settings` is for superusers.
+    let _ctx = crate::acl::AsBootstrapSuperuser::enter();
+    read_one::<String>(
+        "SELECT COALESCE(
+             (SELECT substr(c, length('search_path=') + 1)
+                FROM pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c
+               WHERE c LIKE 'search\\_path=%'
+                 AND s.setrole IN (0, $1::oid)
+                 AND s.setdatabase IN (0, (SELECT oid FROM pg_catalog.pg_database
+                                            WHERE datname = pg_catalog.current_database()))
+               ORDER BY s.setrole <> 0 DESC, s.setdatabase <> 0 DESC LIMIT 1),
+             (SELECT setting FROM pg_catalog.pg_file_settings
+               WHERE name = 'search_path' AND error IS NULL ORDER BY seqno DESC LIMIT 1),
+             (SELECT boot_val FROM pg_catalog.pg_settings WHERE name = 'search_path'))",
+        &[pg_sys::Oid::from(pg_sys::BOOTSTRAP_SUPERUSERID).into()],
+    )
+    .map(Option::unwrap_or_default)
+}
+
+/// Runs `f` under the CDC worker's `search_path` rather than the calling function's pinned
+/// one, so unqualified names in a mapping resolve as they will there. Only for SQL that runs
+/// as the role that wrote it.
+fn with_worker_search_path<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let pinned = read_one::<String>("SELECT pg_catalog.current_setting('search_path')", &[])?
         .unwrap_or_default();
-    read_one::<String>(
-        "SELECT pg_catalog.set_config('search_path', reset_val, true)
-           FROM pg_catalog.pg_settings WHERE name = 'search_path'",
-        &[],
-    )?;
+    let worker = worker_search_path()?;
+    let set = |path: &str| {
+        read_one::<String>("SELECT pg_catalog.set_config('search_path', $1, true)", &[path.into()])
+    };
+    set(&worker)?;
     let out = f();
-    read_one::<String>(
-        "SELECT pg_catalog.set_config('search_path', $1, true)",
-        &[pinned.as_str().into()],
-    )?;
+    set(&pinned)?;
     out
 }
 

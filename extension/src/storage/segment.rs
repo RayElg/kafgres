@@ -15,7 +15,7 @@ mod pending;
 use super::pmeta;
 use pending::PendingRing;
 use super::{
-    FetchSlice, IsolationLevel, LogStore, RawBatch, RetentionPolicy, StoreError, StoreResult,
+    Claim, FetchSlice, IsolationLevel, LogStore, RawBatch, RetentionPolicy, StoreError, StoreResult,
     TopicId, TxnContext,
 };
 
@@ -81,7 +81,11 @@ fn execute_partition_drop(topic: TopicId, partition: i32) {
         }
     }
     let _ = std::fs::remove_dir(log_root().join(topic.to_string()));
+    forget_position(topic, partition);
+}
 
+/// Drops what memory holds about a partition whose files are gone.
+fn forget_position(topic: TopicId, partition: i32) {
     if let Some(plans) = PLANS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         plans.remove(&(topic, partition));
     }
@@ -105,7 +109,7 @@ fn execute_partition_drop(topic: TopicId, partition: i32) {
 const LOG_DIR: &str = "kafgres";
 
 /// In each partition directory: the database that created it. Topic ids are per database, so
-/// a catalog not listing a directory means nothing unless that database made it.
+/// the same id in two databases names the same directory.
 const OWNER_MARKER: &str = ".database";
 
 /// Kafka's own filename convention: base offset, zero-padded to 20 digits.
@@ -117,29 +121,31 @@ pub fn log_presence() -> Result<Option<String>, String> {
 }
 
 fn has_log_on_disk() -> Result<bool, String> {
-    fn any_segment(dir: &Path, depth: usize) -> Result<bool, String> {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-            let path = entry.path();
-            let meta = entry
-                .metadata()
-                .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-            if meta.is_dir() {
-                if depth > 0 && any_segment(&path, depth - 1)? {
-                    return Ok(true);
-                }
-            } else if meta.len() > 0 && path.extension().is_some_and(|x| x == "log") {
+    any_segment(&log_root(), 2)
+}
+
+/// Whether a non-empty `.log` is in `dir` or up to `depth` directories below it.
+fn any_segment(dir: &Path, depth: usize) -> Result<bool, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = entry
+            .metadata()
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            if depth > 0 && any_segment(&path, depth - 1)? {
                 return Ok(true);
             }
+        } else if meta.len() > 0 && path.extension().is_some_and(|x| x == "log") {
+            return Ok(true);
         }
-        Ok(false)
     }
-    any_segment(&log_root(), 2)
+    Ok(false)
 }
 
 /// Relative to the log root; `data_path` places it.
@@ -500,9 +506,10 @@ fn slot_for(slots: &mut [Slot; SLOTS_PER_SHARD], topic: TopicId, partition: i32)
         if slots[i].topic == topic && slots[i].partition == partition {
             return Ok(i);
         }
-        if slots[i].topic == 0 {
+        // Not the end of the search: a dropped partition leaves a hole, and a second slot
+        // would start without the open reservations the first one holds.
+        if slots[i].topic == 0 && free.is_none() {
             free = Some(i);
-            break;
         }
     }
 
@@ -804,17 +811,81 @@ fn database_identity() -> String {
     unsafe { format!("{}/{}", pg_sys::GetSystemIdentifier(), pg_sys::MyDatabaseId.to_u32()) }
 }
 
-/// Marks only a directory it creates: one already there may be another database's, or
-/// predate the marker. A missing mark costs disk, since `sweep_orphans` then keeps the files.
-fn ensure_partition_dir(topic: TopicId, partition: i32) -> StoreResult<()> {
+/// The database a partition directory is marked with; `None` when it has no mark.
+fn marked_owner(dir: &Path) -> StoreResult<Option<String>> {
+    match std::fs::read(dir.join(OWNER_MARKER)) {
+        Ok(owner) => Ok(Some(String::from_utf8_lossy(&owner).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(StoreError::Io(format!("reading the owner of {}: {e}", dir.display()))),
+    }
+}
+
+fn mark_as_ours(dir: &Path) -> StoreResult<()> {
+    std::fs::write(dir.join(OWNER_MARKER), database_identity())
+        .map_err(|e| StoreError::Io(format!("cannot mark {}: {e}", dir.display())))
+}
+
+/// Creates and marks a partition's directory; false when it already exists, whose mark is
+/// left alone because it may be another database's.
+fn ensure_partition_dir(topic: TopicId, partition: i32) -> StoreResult<bool> {
     let dir = data_path(&partition_dir(topic, partition));
     if dir.is_dir() {
+        return Ok(false);
+    }
+    if let Some(parent) = dir.parent() {
+        ensure_dir(parent)?;
+    }
+    let c = CString::new(dir.as_os_str().as_encoded_bytes())
+        .map_err(|_| StoreError::Io(format!("path is not a C string: {}", dir.display())))?;
+    // Its own step, so that of two databases creating one directory only one gets it.
+    if unsafe { pg_sys::MakePGDirectory(c.as_ptr()) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            return Ok(false);
+        }
+        return Err(StoreError::Io(format!("cannot create {}: {e}", dir.display())));
+    }
+    if let Err(e) = mark_as_ours(&dir) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// The oid of the other database of this cluster a partition's files are marked with. A mark
+/// from another cluster was carried here by pg_upgrade or a restore, and is nobody's.
+fn marked_for_another(topic: TopicId, partition: i32) -> StoreResult<Option<i64>> {
+    let owner = marked_owner(&data_path(&partition_dir(topic, partition)))?;
+    let system = unsafe { pg_sys::GetSystemIdentifier() }.to_string();
+    Ok(owner
+        .filter(|o| *o != database_identity())
+        .as_deref()
+        .and_then(|o| o.split_once('/'))
+        .filter(|(s, _)| *s == system)
+        .and_then(|(_, oid)| oid.parse().ok()))
+}
+
+thread_local! {
+    /// Partitions this process has checked: topic ids are never reused, so once is enough.
+    static CHECKED_OWNER: std::cell::RefCell<std::collections::HashSet<(TopicId, i32)>> =
+        Default::default();
+}
+
+/// Call before changing a partition's files. Whether the other database still exists does not
+/// matter: only a broker start takes its files over (`claim_partition`), since it also raises
+/// the epoch and reconciles the log (I5).
+fn refuse_another_databases(topic: TopicId, partition: i32) -> StoreResult<()> {
+    if CHECKED_OWNER.with(|c| c.borrow().contains(&(topic, partition))) {
         return Ok(());
     }
-    ensure_dir(&dir)?;
-    if let Err(e) = std::fs::write(dir.join(OWNER_MARKER), database_identity()) {
-        log!("kafgres: could not mark {} as this database's: {e}", dir.display());
+    if let Some(oid) = marked_for_another(topic, partition)? {
+        return Err(StoreError::Io(format!(
+            "{} belongs to another database (oid {oid}). If that one was dropped, restart to \
+             take the files over",
+            data_path(&partition_dir(topic, partition)).display()
+        )));
     }
+    CHECKED_OWNER.with(|c| c.borrow_mut().insert((topic, partition)));
     Ok(())
 }
 
@@ -1248,6 +1319,7 @@ impl SegmentStore {
     /// One bounded pass of this partition's plan, starting one if warranted. Nothing at or
     /// above `stable_end` (the LSO) is mapped. Returns records removed.
     fn compact_pass(topic: TopicId, partition: i32, stable_end: i64) -> StoreResult<u64> {
+        refuse_another_databases(topic, partition)?;
         let limits = crate::config::compaction_limits(topic);
         let now = now_millis();
         let lag_cutoff = now - limits.min_compaction_lag_ms;
@@ -1955,6 +2027,7 @@ impl SegmentStore {
     }
 
     fn reclaim(&mut self, topic: TopicId, partition: i32, offset: i64) -> StoreResult<u64> {
+        refuse_another_databases(topic, partition)?;
         let start = pmeta::log_start_offset(topic, partition)?;
         let target = offset.max(start);
 
@@ -2415,6 +2488,7 @@ impl LogStore for SegmentStore {
         _txn: Option<&TxnContext>,
     ) -> StoreResult<i64> {
         super::fence::check(topic, partition)?;
+        refuse_another_databases(topic, partition)?;
         // The epoch is taken from the slot under the same lock that hands out the offset, so the
         let seed = self.leader_epoch(topic, partition)?;
         // Read before the lock (SPI is not allowed under it) and cached: a roll threshold need not
@@ -2878,9 +2952,6 @@ impl LogStore for SegmentStore {
             if slots[i].topic == topic && slots[i].partition == partition {
                 return Ok(Some(slots[i].pending_floor()));
             }
-            if slots[i].topic == 0 {
-                break;
-            }
         }
         Ok(None)
     }
@@ -2896,9 +2967,6 @@ impl LogStore for SegmentStore {
             let i = (start + probe) % SLOTS_PER_SHARD;
             if slots[i].topic == topic && slots[i].partition == partition {
                 return Ok(Some(slots[i].next_offset));
-            }
-            if slots[i].topic == 0 {
-                break;
             }
         }
         Ok(None)
@@ -2943,6 +3011,10 @@ impl LogStore for SegmentStore {
         }
         let mut dropped = 0;
         for partition in pmeta::partitions(topic)? {
+            // Not an error, which would keep the topic's other partitions from being reclaimed.
+            if marked_for_another(topic, partition)?.is_some() {
+                continue;
+            }
             let infos = Self::segment_infos(topic, partition)?;
             let cutoff = Self::retention_cutoff(&infos, policy);
             dropped += self.reclaim(topic, partition, cutoff)?;
@@ -2952,11 +3024,73 @@ impl LogStore for SegmentStore {
 
     fn create_partition(&mut self, topic: TopicId, partition: i32, epoch: i32) -> StoreResult<()> {
         pmeta::create_partition(topic, partition, epoch)?;
-        ensure_partition_dir(topic, partition)
+        if ensure_partition_dir(topic, partition)? {
+            // Another database's topic of this id may have left its position behind.
+            forget_position(topic, partition);
+            return Ok(());
+        }
+        // Topic ids are per database, so an existing directory may hold another's log.
+        let dir = data_path(&partition_dir(topic, partition));
+        let ours = |dir: &Path| {
+            marked_owner(dir).map(|o| o.as_deref() == Some(&database_identity()))
+        };
+        if ours(&dir)? {
+            return Ok(());
+        }
+        // An empty one beside a partition of ours is left from an addition that rolled back.
+        if partition > 0
+            && ours(&data_path(&partition_dir(topic, 0)))?
+            && marked_for_another(topic, partition)?.is_none()
+            && !any_segment(&dir, 0).map_err(StoreError::Io)?
+        {
+            return mark_as_ours(&dir);
+        }
+        Err(StoreError::Io(format!(
+            "{} already exists and is not recorded as this database's. Check \
+             kafgres.database: one log directory serves one database. If the files are left \
+             over, move them away",
+            dir.display()
+        )))
+    }
+
+    fn claim_partition(&mut self, topic: TopicId, partition: i32) -> StoreResult<Claim> {
+        let dir = data_path(&partition_dir(topic, partition));
+        // Created if missing, so that no other database can take the name first.
+        match ensure_partition_dir(topic, partition).and_then(|_| marked_owner(&dir)) {
+            Ok(owner) if owner.as_deref() == Some(&database_identity()) => return Ok(Claim::Held),
+            Ok(_) => {}
+            // A full or failing disk must not keep the node from serving its other partitions.
+            Err(e) => {
+                log!("kafgres: WARNING: could not check the owner of {}: {e}", dir.display());
+                return Ok(Claim::Held);
+            }
+        }
+        if let Some(oid) = marked_for_another(topic, partition)? {
+            let exists = crate::fresh::one::<bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE oid::bigint = $1)",
+                &[oid.into()],
+            )
+            .map_err(|e| StoreError::Io(e.to_string()))?;
+            if exists != Some(false) {
+                return Ok(Claim::Another);
+            }
+        }
+        if let Err(e) = mark_as_ours(&dir) {
+            log!("kafgres: WARNING: {e}");
+            return Ok(Claim::Held);
+        }
+        Ok(Claim::Taken)
     }
 
     fn drop_partition(&mut self, topic: TopicId, partition: i32) -> StoreResult<()> {
         pmeta::drop_partition(topic, partition)?;
+        if marked_for_another(topic, partition)?.is_some() {
+            log!(
+                "kafgres: WARNING: kept {}, which belongs to another database",
+                data_path(&partition_dir(topic, partition)).display()
+            );
+            return Ok(());
+        }
         // Defer filesystem removal and shared-memory eviction until the surrounding Postgres
         // transaction commits. If the transaction rolls back (e.g. a lock timeout on
         // DeleteTopics), the partition directory and shared-memory slot stay intact.
@@ -3269,6 +3403,7 @@ impl SegmentStore {
         batch: RawBatch,
         reserve: bool,
     ) -> StoreResult<(i64, i64)> {
+        refuse_another_databases(topic, partition)?;
         let seed = self.leader_epoch(topic, partition)?;
         let (seg_ms, seg_bytes) = roll_bounds_cached(topic);
         Self::with_slot(topic, partition, |st, hints| {
@@ -3393,6 +3528,26 @@ mod tests {
             slice.next_offset, 1,
             "one record was appended after the cut, so the next offset is 1"
         );
+    }
+
+    /// A drop empties a slot others may have probed past.
+    #[pg_test]
+    fn pg_a_slot_is_found_past_the_hole_a_drop_leaves() {
+        use super::{forget_position, partition_hash, shard_of, SLOTS_PER_SHARD};
+        const TOPIC: u32 = 1_900_000_002;
+        let place = |p: i32| (shard_of(TOPIC, p), partition_hash(TOPIC, p) as usize % SLOTS_PER_SHARD);
+        let (first, second) = (1..2000)
+            .find_map(|b| (0..b).find(|a| place(*a) == place(b)).map(|a| (a, b)))
+            .expect("two partitions probing from one slot");
+        for p in [first, second] {
+            SegmentStore::with_slot(TOPIC, p, |st, _| Ok(st.active_since_ms = 42)).expect("slot");
+        }
+        forget_position(TOPIC, first);
+        let store = crate::storage::open();
+        assert!(store.high_watermark_if_tracked(TOPIC, second).expect("lookup").is_some());
+        let kept = SegmentStore::with_slot(TOPIC, second, |st, _| Ok(st.active_since_ms));
+        forget_position(TOPIC, second);
+        assert_eq!(kept.expect("slot"), 42, "a second slot was recovered for it");
     }
 
     /// A leader's late answer must not cut a log this node now owns.

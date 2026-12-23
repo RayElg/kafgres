@@ -111,8 +111,8 @@ column grants, a column added later stops the mapping via `on_error` until it is
 too.
 
 An unqualified `source_table` is in `public`, and its case is significant. Unqualified names
-in the expressions resolve through the database's default `search_path`, not one set in the
-session that calls `kafgres_add_mapping`, so schema-qualify anything outside it.
+in the expressions resolve through the database's default `search_path`, not one set for the
+role or session that calls `kafgres_add_mapping`, so schema-qualify anything outside it.
 
 Do not grant direct `INSERT`, `UPDATE`, or
 `DELETE` on `kafgres_cdc_mappings`; `kafgres_add_mapping` and `kafgres_remove_mapping`

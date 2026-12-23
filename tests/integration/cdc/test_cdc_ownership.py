@@ -161,7 +161,17 @@ def test_an_unqualified_source_is_in_public_and_names_resolve_as_in_the_worker()
         # The worker does not have this path, so accepting it would dead-letter every change.
         out = as_role("cdc_alice", "SET search_path = own_s, public; " + add("n", "own_hidden(new.val)"))
         assert out.returncode != 0 and "own_hidden" in out.stderr, out.stderr
+        must("ALTER ROLE cdc_alice SET search_path = own_s, public")
+        out = as_role("cdc_alice", add("n", "own_hidden(new.val)"))
+        assert out.returncode != 0 and "own_hidden" in out.stderr, out.stderr
+
+        # The database's own default is the worker's too.
+        must("ALTER DATABASE postgres SET search_path = own_s, public")
+        out = as_role("cdc_alice", add("n", "own_hidden(new.val)"))
+        assert out.returncode == 0, out.stderr
     finally:
+        must("ALTER DATABASE postgres RESET search_path")
+        must("ALTER ROLE cdc_alice RESET search_path")
         sql("DELETE FROM kafgres_cdc_mappings")
         must("DROP FUNCTION public.own_shout(text)")
 

@@ -13,6 +13,7 @@ use kafgres_codec::framing::{take_frame, FrameError};
 use kafgres_codec::generated::fetch_request::FetchRequest;
 use kafgres_codec::prelude::*;
 
+use crate::storage::Claim;
 use crate::handlers::{self, metadata::ClusterConfig, HandlerError};
 
 mod dispatch;
@@ -1425,8 +1426,24 @@ fn raise_leader_epochs() -> bool {
             let partitions = crate::meta::all_partitions()?;
             let mut store = crate::storage::open();
             let mut raised = 0usize;
+            let mut taken = 0usize;
             let mut highest = 0;
             for (topic_id, partition) in partitions {
+                // The catalog of a copied database lists the original's partitions too.
+                match crate::storage::LogStore::claim_partition(&mut *store, topic_id, partition)
+                    .map_err(|e| HandlerError::Internal(e.to_string()))?
+                {
+                    Claim::Held => {}
+                    Claim::Taken => taken += 1,
+                    Claim::Another => {
+                        log!(
+                            "kafgres: WARNING: topic {topic_id} partition {partition} belongs \
+                             to another database of this cluster and cannot be written from \
+                             this one"
+                        );
+                        continue;
+                    }
+                }
                 // No per-partition error arm: a lock or statement timeout in here is a
                 // failure of the whole raise, retried before anything is served.
                 let current = crate::storage::LogStore::leader_epoch(&*store, topic_id, partition)
@@ -1452,6 +1469,12 @@ fn raise_leader_epochs() -> bool {
                 crate::producer::forget_past(topic_id, partition, end)
                     .map_err(|e| HandlerError::Internal(e.to_string()))?;
                 crate::producer::note_startup_end(topic_id, partition, end);
+            }
+            if taken > 0 {
+                log!(
+                    "kafgres: recorded {taken} partition directories with no current owner as \
+                     this database's; no other database can write them now"
+                );
             }
             Ok((highest, raised, boot))
         })
@@ -1495,6 +1518,12 @@ fn reconcile_recovered_tails() -> bool {
             let mut store = crate::storage::open();
             let mut reconciled = Vec::new();
             for (topic_id, partition) in crate::meta::all_partitions()? {
+                if crate::storage::LogStore::claim_partition(&mut *store, topic_id, partition)
+                    .map_err(|e| HandlerError::Internal(e.to_string()))?
+                    == Claim::Another
+                {
+                    continue;
+                }
                 match reconcile_partition(&mut *store, topic_id, partition) {
                     Ok(()) => reconciled.push((topic_id, partition)),
                     Err(e) if fence::fence(topic_id, partition) => log!(

@@ -384,6 +384,15 @@ pub struct TxnContext {
     pub producer_epoch: i16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    Held,
+    /// The files had no owner, or one that is gone.
+    Taken,
+    /// Another database of this cluster owns them: leave them alone.
+    Another,
+}
+
 /// Storage error; each variant maps to a Kafka error code, so the same condition
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -562,6 +571,12 @@ pub trait LogStore: Send {
         -> StoreResult<u64>;
 
     fn create_partition(&mut self, topic: TopicId, partition: i32, epoch: i32) -> StoreResult<()>;
+    /// At start, for each partition the catalog lists: record its files as this database's,
+    /// unless they are another's.
+    fn claim_partition(&mut self, _topic: TopicId, _partition: i32) -> StoreResult<Claim> {
+        Ok(Claim::Held)
+    }
+
     fn drop_partition(&mut self, topic: TopicId, partition: i32) -> StoreResult<()>;
 
     /// Append a batch whose offsets belong to an uncommitted transaction; returns
