@@ -545,6 +545,8 @@ fn plan_partition(
     records: Option<&kafgres_codec::bytes::Bytes>,
     txn: TxnCtx<'_>,
 ) -> Result<PartitionPlan, AppendError> {
+    // Before the window check, whose rebuild reads the log and would answer REQUEST_TIMED_OUT.
+    crate::storage::fence::check(tid, index).map_err(AppendError::Store)?;
     let mut batches: Vec<(RecordBatch, Decision)> = Vec::new();
     let Some(records) = records.filter(|r| !r.is_empty()) else {
         return Ok(PartitionPlan {
@@ -733,6 +735,11 @@ fn write_partition(
             Decision::Plain => None,
             Decision::Append(idem) => Some(idem),
             Decision::Duplicate { base_offset } => {
+                // Not the open transaction's `first_offset`: below produce v12 the epoch is
+                // the same across transactions, so this may be a batch of one already
+                // committed, which an abort would then hide. A batch of the open one was
+                // stamped with its window row, or by `rebuild_window` after a crash (which
+                // needs the partition's row: a v12+ produce that lost it is not re-registered).
                 base.get_or_insert(*base_offset);
                 continue;
             }

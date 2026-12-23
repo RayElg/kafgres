@@ -31,6 +31,7 @@ fn valid_source(source: &str) -> bool {
 }
 
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_add_mapping(
     mapping_name: &str,
     source_table: &str,
@@ -53,7 +54,29 @@ fn kafgres_add_mapping(
         error!("kafgres: no such topic {topic:?}; create it before mapping to it");
     }
 
-    render_check(source_table, value_expr, key_expr, filter_expr);
+    let caller_oid = unsafe { pg_sys::GetUserId() };
+    let caller_is_super = unsafe { pg_sys::superuser() };
+    let owner = {
+        let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
+        if caller_is_super {
+            // A superuser edits another role's mapping without taking it over, which would
+            // make it render as a superuser. One whose owner is unset or dropped is adopted.
+            existing_owner(mapping_name).unwrap_or(caller_oid)
+        } else {
+            refuse_unless_owner(mapping_name, caller_oid);
+            caller_oid
+        }
+    };
+
+    // Checked as the role it will render as.
+    {
+        let _as_owner = (owner != caller_oid).then(|| AsRole::enter(owner));
+        render_check(source_table, value_expr, key_expr, filter_expr);
+        // The CDC worker renders on the server and checks "localhost" in `render_phase`, so
+        // check with the same host here rather than the defining client's address.
+        let role = current_role_name().unwrap_or_else(|e| error!("kafgres: {e}"));
+        crate::acl::sql_require(crate::acl::Operation::Write, &role, "localhost", topic);
+    }
 
     // Created here, before this transaction writes, unless that would wait on a long
     // transaction. Otherwise the worker creates it once the mapping commits; not an error,
@@ -74,40 +97,125 @@ fn kafgres_add_mapping(
         }
     }
 
+    // Write under the bootstrap superuser so callers only need EXECUTE on this function
+    // (not direct DML on kafgres_cdc_mappings), while recording `owner`. The owner is matched
+    // again on the row itself: another session may have created the mapping since the check.
+    let saved = {
+        let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
+        rows_changed(
+            "INSERT INTO kafgres_cdc_mappings AS m
+                    (mapping_name, source_table, topic, key_expr, value_expr, filter_expr, owner)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::regrole)
+             ON CONFLICT (mapping_name) DO UPDATE SET
+                source_table = EXCLUDED.source_table,
+                topic = EXCLUDED.topic,
+                key_expr = EXCLUDED.key_expr,
+                value_expr = EXCLUDED.value_expr,
+                filter_expr = EXCLUDED.filter_expr,
+                owner = EXCLUDED.owner,
+                -- A new definition renders whatever the slot replays, not only what follows it.
+                delivered_lsn = NULL,
+                delivered_seq = NULL
+              WHERE m.owner = $7
+                 OR ($8 AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.oid = m.owner))
+             RETURNING 1",
+            &[
+                mapping_name.into(),
+                source_table.into(),
+                topic.into(),
+                key_expr.into(),
+                value_expr.into(),
+                filter_expr.into(),
+                owner.into(),
+                caller_is_super.into(),
+            ],
+        )
+    };
+    if saved == 0 {
+        refuse_changed_owner(mapping_name);
+    }
+    true
+}
+
+/// Runs a statement ending in `RETURNING` and counts the rows it wrote.
+fn rows_changed(sql: &str, args: &[pgrx::datum::DatumWithOid<'_>]) -> usize {
+    Spi::connect_mut(|client| client.update(sql, None, args).map(|rows| rows.len()))
+        .unwrap_or_else(|e| error!("kafgres: {e}"))
+}
+
+fn refuse_changed_owner(mapping_name: &str) -> ! {
+    pgrx::ereport!(
+        pgrx::PgLogLevel::ERROR,
+        pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+        format!(
+            "kafgres: another session created, removed or reassigned mapping {mapping_name:?} \
+             meanwhile; nothing was changed"
+        )
+    );
+    unreachable!()
+}
+
+/// The mapping's owner, if it has one whose role still exists.
+fn existing_owner(mapping_name: &str) -> Option<pg_sys::Oid> {
+    read_one::<pg_sys::Oid>(
+        "SELECT (SELECT r.oid FROM kafgres_cdc_mappings m JOIN pg_roles r ON r.oid = m.owner
+                  WHERE m.mapping_name = $1)",
+        &[mapping_name.into()],
+    )
+    .unwrap_or_else(|e| error!("kafgres: {e}"))
+}
+
+#[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
+fn kafgres_remove_mapping(mapping_name: &str) -> bool {
+    let caller_oid = unsafe { pg_sys::GetUserId() };
+    let caller_is_super = unsafe { pg_sys::superuser() };
+    let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
+    if !caller_is_super {
+        refuse_unless_owner(mapping_name, caller_oid);
+    }
+    // The owner again: another role may have created the mapping since the check.
     Spi::run_with_args(
-        "INSERT INTO kafgres_cdc_mappings
-                (mapping_name, source_table, topic, key_expr, value_expr, filter_expr)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (mapping_name) DO UPDATE SET
-            source_table = EXCLUDED.source_table,
-            topic = EXCLUDED.topic,
-            key_expr = EXCLUDED.key_expr,
-            value_expr = EXCLUDED.value_expr,
-            filter_expr = EXCLUDED.filter_expr,
-            -- A new definition renders whatever the slot replays, not only what follows it.
-            delivered_lsn = NULL,
-            delivered_seq = NULL",
-        &[
-            mapping_name.into(),
-            source_table.into(),
-            topic.into(),
-            key_expr.into(),
-            value_expr.into(),
-            filter_expr.into(),
-        ],
+        "DELETE FROM kafgres_cdc_mappings WHERE mapping_name = $1 AND ($2 OR owner = $3)",
+        &[mapping_name.into(), caller_is_super.into(), caller_oid.into()],
     )
     .unwrap_or_else(|e| error!("kafgres: {e}"));
     true
 }
 
-#[pg_extern]
-fn kafgres_remove_mapping(mapping_name: &str) -> bool {
-    Spi::run_with_args(
-        "DELETE FROM kafgres_cdc_mappings WHERE mapping_name = $1",
-        &[mapping_name.into()],
-    )
+/// For a non-superuser: an existing mapping must be the caller's. One with no owner (made
+/// before owners were recorded) is left to a superuser, who knows whose it was.
+fn refuse_unless_owner(mapping_name: &str, caller_oid: pg_sys::Oid) {
+    let existing: Option<(pg_sys::Oid, String)> = Spi::connect(|client| {
+        let rows = client.select(
+            "SELECT COALESCE(owner::oid, 0::oid), COALESCE(owner::text, '')
+               FROM kafgres_cdc_mappings WHERE mapping_name = $1",
+            Some(1),
+            &[mapping_name.into()],
+        )?;
+        for r in rows {
+            let oid = r.get::<pg_sys::Oid>(1)?.unwrap_or(pg_sys::InvalidOid);
+            let name = utf8(r.get::<Utf8Text>(2)?).unwrap_or_default();
+            return Ok::<_, pgrx::spi::Error>(Some((oid, name)));
+        }
+        Ok(None)
+    })
     .unwrap_or_else(|e| error!("kafgres: {e}"));
-    true
+    let denied = match existing {
+        None => return,
+        Some((oid, _)) if oid == caller_oid => return,
+        Some((oid, _)) if oid == pg_sys::InvalidOid => {
+            format!("kafgres: permission denied: mapping {mapping_name:?} has no owner")
+        }
+        Some((_, owner)) => {
+            format!("kafgres: permission denied: mapping {mapping_name:?} is owned by {owner:?}")
+        }
+    };
+    pgrx::ereport!(
+        pgrx::PgLogLevel::ERROR,
+        pgrx::PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
+        denied
+    );
 }
 
 fn mapping_query(
@@ -134,6 +242,8 @@ fn mapping_query(
         );
     }
 
+    // An unqualified source is in `public`, and case is kept, as when changes are matched to it.
+    let source = qualified(source);
     // Placeholders; the names must be in scope so the check matches what the renderer provides.
     format!(
         "SELECT ({key})::text AS k, ({value_expr})::text AS v
@@ -152,8 +262,49 @@ fn mapping_query(
 
 fn render_check(source: &str, value_expr: &str, key_expr: Option<&str>, filter_expr: Option<&str>) {
     let sql = mapping_query(source, value_expr, key_expr, filter_expr, "I", "false");
-    Spi::connect(|client| client.select(&sql, Some(1), &[]).map(|_| ()))
-        .unwrap_or_else(|e| error!("kafgres: {e}"));
+    with_worker_search_path(|| {
+        Spi::connect(|client| client.select(&sql, Some(1), &[]).map(|_| ()))
+            .map_err(|e| e.to_string())
+    })
+    .unwrap_or_else(|e| error!("kafgres: {e}"));
+}
+
+/// The `search_path` a background worker starts with: the bootstrap superuser's in this
+/// database. Not this session's default, which may come from its own role or connection.
+fn worker_search_path() -> Result<String, String> {
+    // `pg_file_settings` is for superusers.
+    let _ctx = crate::acl::AsBootstrapSuperuser::enter();
+    read_one::<String>(
+        "SELECT COALESCE(
+             (SELECT substr(c, length('search_path=') + 1)
+                FROM pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c
+               WHERE c LIKE 'search\\_path=%'
+                 AND s.setrole IN (0, $1::oid)
+                 AND s.setdatabase IN (0, (SELECT oid FROM pg_catalog.pg_database
+                                            WHERE datname = pg_catalog.current_database()))
+               ORDER BY s.setrole <> 0 DESC, s.setdatabase <> 0 DESC LIMIT 1),
+             (SELECT setting FROM pg_catalog.pg_file_settings
+               WHERE name = 'search_path' AND error IS NULL ORDER BY seqno DESC LIMIT 1),
+             (SELECT boot_val FROM pg_catalog.pg_settings WHERE name = 'search_path'))",
+        &[pg_sys::Oid::from(pg_sys::BOOTSTRAP_SUPERUSERID).into()],
+    )
+    .map(Option::unwrap_or_default)
+}
+
+/// Runs `f` under the CDC worker's `search_path` rather than the calling function's pinned
+/// one, so unqualified names in a mapping resolve as they will there. Only for SQL that runs
+/// as the role that wrote it.
+fn with_worker_search_path<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let pinned = read_one::<String>("SELECT pg_catalog.current_setting('search_path')", &[])?
+        .unwrap_or_default();
+    let worker = worker_search_path()?;
+    let set = |path: &str| {
+        read_one::<String>("SELECT pg_catalog.set_config('search_path', $1, true)", &[path.into()])
+    };
+    set(&worker)?;
+    let out = f();
+    set(&pinned)?;
+    out
 }
 
 #[pg_extern]
@@ -403,6 +554,7 @@ fn running_transactions_finish(within: std::time::Duration) -> bool {
 }
 
 fn enabled_mappings_exist() -> bool {
+    let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
     read_one::<bool>(
         "SELECT EXISTS(SELECT 1 FROM kafgres_cdc_mappings WHERE enabled)",
         &[],
@@ -454,7 +606,9 @@ fn create_slot() -> Result<(), String> {
     })
     .map_err(|e| format!("could not create the CDC slot: {e}"))?;
 
-    // Positions belong to the slot they were delivered from; a new slot starts afresh.
+    // Positions belong to the slot they were delivered from; a new slot starts afresh. Every
+    // role's mappings, which only a superuser may update.
+    let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
     Spi::run("UPDATE kafgres_cdc_mappings SET delivered_lsn = NULL, delivered_seq = NULL")
         .map_err(|e| format!("could not reset CDC delivery positions: {e}"))?;
 
@@ -658,6 +812,9 @@ struct Head<'a> {
     schema: Option<std::borrow::Cow<'a, str>>,
     #[serde(default, borrow)]
     table: Option<std::borrow::Cow<'a, str>>,
+    /// Still names the table after a rename.
+    #[serde(default)]
+    relid: Option<u32>,
     /// Kept as text: runs compare shapes by it, and only a rendered run parses it.
     #[serde(default, borrow)]
     cols: Option<&'a serde_json::value::RawValue>,
@@ -692,9 +849,11 @@ struct Txn {
     tables: std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
 }
 
-/// One mapping's changes being collected into a chunk: consecutive, one shape, bounded bytes.
+/// One mapping's changes being collected into a chunk: consecutive, one table and shape,
+/// bounded bytes.
 struct Run {
     cols: String,
+    relid: Option<u32>,
     body: String,
     hold: Option<u64>,
     last: Pos,
@@ -782,14 +941,21 @@ struct Drain<'a> {
 }
 
 impl Drain<'_> {
-    fn offer(&mut self, lane: usize, pos: Pos, hold: Option<u64>, cols: &str, element: &str) {
+    fn offer(
+        &mut self,
+        lane: usize,
+        pos: Pos,
+        hold: Option<u64>,
+        (relid, cols): (Option<u32>, &str),
+        element: &str,
+    ) {
         let l = &self.lanes[lane];
         if l.stopped.is_some() || l.delivered.is_some_and(|d| pos <= d) {
             return;
         }
         // I1: rows arrive in commit order and runs flush in that order. A shape change closes
         // the run for good, since a recurring shape must not merge two runs apart in time.
-        if l.run.as_ref().is_some_and(|r| r.cols != cols) {
+        if l.run.as_ref().is_some_and(|r| r.cols != cols || r.relid != relid) {
             self.flush(lane);
         }
         while self.buffered > 0 && self.buffered + element.len() + 2 > self.chunk_bytes {
@@ -806,6 +972,7 @@ impl Drain<'_> {
         }
         let run = self.lanes[lane].run.get_or_insert_with(|| Run {
             cols: cols.to_string(),
+            relid,
             body: String::from("["),
             hold,
             last: pos,
@@ -859,14 +1026,14 @@ impl Drain<'_> {
         };
 
         let mut failed: Option<(Option<u64>, String)> = None;
-        match self.produce(lane, &cols, &format!("{}]", run.body), run.last) {
+        match self.produce(lane, (run.relid, &cols[..]), &format!("{}]", run.body), run.last) {
             Ok(()) => {}
             // Nothing was appended, so retry one transaction at a time and hold the slot at
             // the one that fails.
             Err(Failed::Render(e)) if m.on_error == "stall" && run.ends.len() > 1 => {
                 failed = Some((run.hold, e));
                 for (hold, last, body) in transactions(&run) {
-                    match self.produce(lane, &cols, &body, last) {
+                    match self.produce(lane, (run.relid, &cols[..]), &body, last) {
                         Ok(()) => failed = None,
                         Err(f) => {
                             failed = Some((hold, f.message()));
@@ -885,10 +1052,16 @@ impl Drain<'_> {
     }
 
     /// Render and append one run; on success `last` becomes the lane's delivered position.
-    fn produce(&mut self, lane: usize, cols: &[(String, String)], body: &str, last: Pos) -> Result<(), Failed> {
+    fn produce(
+        &mut self,
+        lane: usize,
+        (relid, cols): (Option<u32>, &[(String, String)]),
+        body: &str,
+        last: Pos,
+    ) -> Result<(), Failed> {
         let m = self.lanes[lane].m;
         let mode = self.mode;
-        let (n, partitions) = step(mode, || render_and_produce(m, cols, body)).map_err(Failed::Render)?;
+        let (n, partitions) = step(mode, || render_and_produce(m, relid, cols, body)).map_err(Failed::Render)?;
         self.produced += n;
         // Recorded now (even with nothing appended, to avoid a second dead letter), so a
         // failure later in the peek does not replay it.
@@ -1095,7 +1268,17 @@ fn stream<'a>(
         buffered: 0,
         lanes: mappings
             .iter()
-            .map(|m| Lane { m, delivered: m.delivered, moved: false, run: None, stopped: None })
+            .map(|m| Lane {
+                m,
+                delivered: m.delivered,
+                moved: false,
+                run: None,
+                // The worker drains past a snapshot only when it cannot proceed; its own
+                // changes wait for it.
+                stopped: (mode == Mode::Worker && m.snapshotting).then(|| {
+                    (None, format!("mapping {:?} holds the CDC slot until its snapshot can run", m.name))
+                }),
+            })
             .collect(),
         appended: Default::default(),
         produced: 0,
@@ -1137,7 +1320,7 @@ fn stream<'a>(
                     if let Some(t) = txn.take().filter(|t| t.events > 0) {
                         let element = summary_element(&t);
                         for &lane in &summary_lanes {
-                            d.offer(lane, (t.end, SUMMARY_SEQ), t.prev, "[]", &element);
+                            d.offer(lane, (t.end, SUMMARY_SEQ), t.prev, (None, "[]"), &element);
                         }
                     }
                     last_end = Some(lsn);
@@ -1156,7 +1339,7 @@ fn stream<'a>(
                         let cols = head.cols.map_or("[]", |c| c.get());
                         let element = format!(r#"{{"lsn":"{lsn_text}","ch":{data}}}"#);
                         for &lane in lanes {
-                            d.offer(lane, pos, hold, cols, &element);
+                            d.offer(lane, pos, hold, (head.relid, cols), &element);
                         }
                     }
                     if !summary_lanes.is_empty() {
@@ -1269,16 +1452,84 @@ struct Mapping {
     key_expr: Option<String>,
     filter_expr: Option<String>,
     on_error: String,
+    /// None for a mapping made before owners were recorded: it renders nothing until a
+    /// superuser sets one.
+    owner: Option<pg_sys::Oid>,
     /// The last change this mapping rendered, so a replay held for another mapping skips it.
     delivered: Option<Pos>,
+    /// A snapshot is pending or running.
+    snapshotting: bool,
 }
 
 fn same_definitions(a: &[Mapping], b: &[Mapping]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| {
-            (&x.name, &x.source, &x.topic, &x.value_expr, &x.key_expr, &x.filter_expr, &x.on_error)
-                == (&y.name, &y.source, &y.topic, &y.value_expr, &y.key_expr, &y.filter_expr, &y.on_error)
+            (&x.name, &x.source, &x.topic, &x.value_expr, &x.key_expr, &x.filter_expr, &x.on_error, &x.owner)
+                == (&y.name, &y.source, &y.topic, &y.value_expr, &y.key_expr, &y.filter_expr, &y.on_error, &y.owner)
         })
+}
+
+/// Switches the current user to a mapping's owner in a security-restricted context.
+struct AsRole {
+    user: pg_sys::Oid,
+    context: std::os::raw::c_int,
+}
+
+impl AsRole {
+    fn enter(role_oid: pg_sys::Oid) -> Self {
+        let mut user = pg_sys::InvalidOid;
+        let mut context = 0;
+        unsafe {
+            pg_sys::GetUserIdAndSecContext(&mut user, &mut context);
+            pg_sys::SetUserIdAndSecContext(
+                role_oid,
+                context
+                    | pg_sys::SECURITY_LOCAL_USERID_CHANGE as std::os::raw::c_int
+                    | pg_sys::SECURITY_RESTRICTED_OPERATION as std::os::raw::c_int,
+            );
+        }
+        AsRole { user, context }
+    }
+}
+
+impl Drop for AsRole {
+    fn drop(&mut self) {
+        unsafe { pg_sys::SetUserIdAndSecContext(self.user, self.context) };
+    }
+}
+
+fn current_role_name() -> Result<String, String> {
+    read_one::<String>("SELECT current_user::text", &[])?
+        .ok_or_else(|| "could not determine current_user".to_string())
+}
+
+/// The owner's role oid, current name, and whether it is a superuser.
+fn owner_role(m: &Mapping) -> Result<(pg_sys::Oid, String, bool), String> {
+    let Some(owner_oid) = m.owner else {
+        return Err(format!(
+            "mapping {:?} has no owner, so it renders nothing; a superuser must set one with \
+             UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '{}'",
+            m.name,
+            m.name.replace('\'', "''")
+        ));
+    };
+    let found: Option<(String, bool)> = Spi::connect(|client| {
+        let rows = client.select(
+            "SELECT rolname::text, rolsuper FROM pg_catalog.pg_roles WHERE oid = $1",
+            Some(1),
+            &[owner_oid.into()],
+        )?;
+        for r in rows {
+            if let Some(name) = utf8(r.get::<Utf8Text>(1)?) {
+                return Ok::<_, pgrx::spi::Error>(Some((name, r.get::<bool>(2)?.unwrap_or(false))));
+            }
+        }
+        Ok(None)
+    })
+    .map_err(|e| e.to_string())?;
+    found
+        .map(|(name, is_super)| (owner_oid, name, is_super))
+        .ok_or_else(|| format!("mapping owner role (oid {}) does not exist", owner_oid.to_u32()))
 }
 
 /// A read-only SPI query uses the active snapshot, which in a worker step predates commits
@@ -1294,7 +1545,8 @@ fn load_mappings() -> Result<Vec<Mapping>, String> {
     Spi::connect(|client| {
         let rows = client.select(
             "SELECT mapping_name, source_table, topic, value_expr, key_expr, filter_expr,
-                    on_error, delivered_lsn::text, delivered_seq
+                    on_error, owner::oid, delivered_lsn::text, delivered_seq,
+                    snapshot IN ('pending', 'running')
                FROM kafgres_cdc_mappings WHERE enabled ORDER BY mapping_name",
             None,
             &[],
@@ -1309,10 +1561,12 @@ fn load_mappings() -> Result<Vec<Mapping>, String> {
                 key_expr: utf8(r.get::<Utf8Text>(5)?),
                 filter_expr: utf8(r.get::<Utf8Text>(6)?),
                 on_error: utf8(r.get::<Utf8Text>(7)?).unwrap_or_else(|| "skip".into()),
-                delivered: match (r.get::<String>(8)?, r.get::<i64>(9)?) {
+                owner: r.get::<pg_sys::Oid>(8)?,
+                delivered: match (r.get::<String>(9)?, r.get::<i64>(10)?) {
                     (Some(lsn), Some(seq)) => parse_lsn(&lsn).map(|end| (end, seq)),
                     _ => None,
                 },
+                snapshotting: r.get::<bool>(11)?.unwrap_or(false),
             });
         }
         Ok::<_, pgrx::spi::Error>(out)
@@ -1327,8 +1581,32 @@ fn split_source(source: &str) -> (String, String) {
     }
 }
 
+fn qualified(source: &str) -> String {
+    let (schema, table) = split_source(source);
+    format!("{}.{}", quote_ident(&schema), quote_ident(&table))
+}
+
+/// Whether `role` may read every column of a table, by a grant on it or on each column;
+/// `None` when the table no longer exists.
+fn may_select(role: pg_sys::Oid, relid: pg_sys::Oid) -> Result<Option<bool>, String> {
+    read_one::<bool>(
+        "SELECT pg_catalog.has_table_privilege($1::oid, $2::oid, 'SELECT')
+             OR (pg_catalog.has_any_column_privilege($1::oid, $2::oid, 'SELECT')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_attribute a
+                      WHERE a.attrelid = $2::oid AND a.attnum > 0
+                        AND NOT a.attisdropped
+                        AND NOT pg_catalog.has_column_privilege(
+                                $1::oid, $2::oid, a.attnum, 'SELECT')))",
+        &[role.into(), relid.into()],
+    )
+}
+
+/// `relid` is the changes' table. `None` for a snapshot page, which was read as the owner,
+/// and for transaction summaries, which have no table.
 fn render(
     m: &Mapping,
+    relid: Option<u32>,
     columns: &[(String, String)],
     changes: &str,
 ) -> Result<Vec<(Option<String>, Option<String>)>, String> {
@@ -1348,10 +1626,29 @@ fn render(
         m.key_expr.as_deref(),
         m.filter_expr.as_deref(),
     );
+    let (owner_oid, _, _) = owner_role(m)?;
+
+    // Save/restore user & security context around `atomically` because a Postgres ERROR
+    // longjmp inside the savepoint skips Rust Drop and subtransaction rollback does not
+    // restore SetUserIdAndSecContext.
+    let mut saved_user = pg_sys::InvalidOid;
+    let mut saved_ctx = 0;
+    unsafe { pg_sys::GetUserIdAndSecContext(&mut saved_user, &mut saved_ctx) };
+
     // In a savepoint: uncontained, one bad row aborts the whole worker transaction.
     let rendered = crate::dbtx::atomically(
         || {
             Spi::run("SET LOCAL statement_timeout = '30s'").map_err(|e| e.to_string())?;
+            let _as_owner = AsRole::enter(owner_oid);
+            // The query reads the change, not the table, so Postgres checks nothing. All
+            // columns, as `render_check` needs: the change carries every one of them. By OID,
+            // since a change outlives its table's name; a dropped table has no grants left to
+            // check, and holding back its last changes would lose them.
+            if let Some(relid) = relid {
+                if may_select(owner_oid, relid.into())? == Some(false) {
+                    return Err(format!("permission denied for table {}", m.source));
+                }
+            }
             Spi::connect(|client| {
                 let rows = client.select(&sql, None, &[ServerText(changes).into()])?;
                 let mut out = Vec::new();
@@ -1363,7 +1660,9 @@ fn render(
             .map_err(|e| e.to_string())
         },
         |caught| caught.to_string(),
-    )?;
+    );
+    unsafe { pg_sys::SetUserIdAndSecContext(saved_user, saved_ctx) };
+    let rendered = rendered?;
 
     // Checked here, so an oversize record fails as a render and takes the per-change retry.
     let mut total = 0usize;
@@ -1387,15 +1686,24 @@ fn render(
 /// Render all, then append all: an append holds its partition lock until commit and must not span renders.
 fn render_and_produce(
     m: &Mapping,
+    relid: Option<u32>,
     columns: &[(String, String)],
     changes: &str,
 ) -> Result<(usize, Appended), String> {
-    let Some((target, rendered)) = render_phase(m, columns, changes)? else {
+    let Some((target, rendered)) = render_phase(m, relid, columns, changes)? else {
         return Ok((0, Appended::new()));
     };
 
     if let Err(e) = Spi::run("SET LOCAL lock_timeout = '2s'") {
         return Err(e.to_string());
+    }
+
+    // Before any append: past the first, a failure dead-letters the batch and duplicates on
+    // replay. The lane holds here until the partition is served again.
+    for (key, _) in &rendered {
+        let p = partition_for(&target, key.as_deref());
+        crate::storage::fence::check(target.topic_id, p)
+            .map_err(|e| format!("{} partition {p}: {e}", m.topic))?;
     }
 
     let mut n = 0;
@@ -1425,10 +1733,27 @@ fn render_and_produce(
 /// Render without appending; `None` means the changes were dead-lettered and the drain carries on.
 fn render_phase(
     m: &Mapping,
+    relid: Option<u32>,
     columns: &[(String, String)],
     changes: &str,
 ) -> Result<Option<(Target, Vec<(Option<String>, Option<String>)>)>, String> {
-    let target = match resolve_topic(&m.topic) {
+    // Pre-upgrade ownerless mapping: not dead-lettered even under 'skip' — the
+    // changes are fine and render once a superuser assigns an owner.
+    if m.owner.is_none() {
+        return Err(owner_role(m).unwrap_err());
+    }
+    let resolved = owner_role(m).and_then(|(_, owner_name, owner_is_super)| {
+        resolve_topic(&m.topic).and_then(|t| {
+            // Checked on every render, so revoking the owner's WRITE stops the mapping as it
+            // would stop the owner's own produce.
+            match crate::acl::role_may(crate::acl::Operation::Write, &owner_name, owner_is_super, "localhost", &m.topic) {
+                Ok(true) => Ok(t),
+                Ok(false) => Err(format!("User:{owner_name} is not allowed to write topic {:?}", m.topic)),
+                Err(e) => Err(format!("could not read kafgres_acls: {e}")),
+            }
+        })
+    });
+    let target = match resolved {
         Ok(t) => t,
         Err(e) => {
             if m.on_error == "stall" {
@@ -1442,7 +1767,7 @@ fn render_phase(
         }
     };
 
-    let rendered = match render(m, columns, changes) {
+    let rendered = match render(m, relid, columns, changes) {
         Ok(rendered) => rendered,
         // One set-based query cannot say which change raised; retry one at a time to divert only the offender.
         Err(batch_err) => {
@@ -1452,7 +1777,7 @@ fn render_phase(
             let mut out: Vec<(Option<String>, Option<String>)> = Vec::new();
             let mut held = 0usize;
             for one in split_changes(changes)? {
-                match render(m, columns, &one) {
+                match render(m, relid, columns, &one) {
                     Ok(rows) => {
                         held += rows
                             .iter()
@@ -1541,16 +1866,20 @@ fn dead_letter(m: &Mapping, one: &str, err: &str) {
     }
 }
 
+/// Same murmur2 as `kafgres_produce()`, so a key lands on one partition on either write path.
+fn partition_for(target: &Target, key: Option<&str>) -> i32 {
+    match key {
+        Some(k) => (crate::produce_sql::murmur2(k.as_bytes()) & 0x7fff_ffff) % target.partitions,
+        None => 0,
+    }
+}
+
 /// Plain `append`, not the pending+marker path: there is no caller transaction to tie visibility to.
 fn produce_rendered(target: &Target, key: Option<&str>, value: Option<&str>) -> Result<i32, String> {
     use crate::storage::RawBatch;
     use kafgres_codec::records::{build_batch, NewRecord, RecordBatch};
 
-    // Same murmur2 as `kafgres_produce()`, so a key lands on one partition on either write path.
-    let partition = match key {
-        Some(k) => (crate::produce_sql::murmur2(k.as_bytes()) & 0x7fff_ffff) % target.partitions,
-        None => 0,
-    };
+    let partition = partition_for(target, key);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1585,6 +1914,7 @@ fn produce_rendered(target: &Target, key: Option<&str>, value: Option<&str>) -> 
 
 /// Call as the first statement of a transaction: slot creation is refused in one that has written.
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_cdc_create_slot() -> bool {
     match ensure_slot() {
         Ok(created) => created,
@@ -1718,8 +2048,7 @@ fn primary_key_of(source: &str) -> Result<Vec<(String, String)>, String> {
              reconstructable from anything this broker keeps"
         ));
     }
-    let (schema, table) = split_source(source);
-    let qualified = format!("{}.{}", quote_ident(&schema), quote_ident(&table));
+    let qualified = qualified(source);
     let cols: Vec<(String, String)> = Spi::connect(|client| {
         let rows = client.select(
             "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod)
@@ -1750,8 +2079,7 @@ fn primary_key_of(source: &str) -> Result<Vec<(String, String)>, String> {
 }
 
 fn shape_of(source: &str) -> Result<Vec<(String, String)>, String> {
-    let (schema, table) = split_source(source);
-    let qualified = format!("{}.{}", quote_ident(&schema), quote_ident(&table));
+    let qualified = qualified(source);
     Spi::connect(|client| {
         let rows = client.select(
             "SELECT attname::text, format_type(atttypid, atttypmod)
@@ -1780,8 +2108,7 @@ fn snapshot_page(
     cursor: Option<&str>,
     limit: i32,
 ) -> Result<(String, Option<String>, i64), String> {
-    let (schema, table) = split_source(source);
-    let qualified = format!("{}.{}", quote_ident(&schema), quote_ident(&table));
+    let qualified = qualified(source);
 
     let order: Vec<String> = pk.iter().map(|(n, _)| quote_ident(n)).collect();
     let order_asc = order.join(", ");
@@ -1851,14 +2178,78 @@ fn snapshot_page(
     .map_err(|e| e.to_string())
 }
 
-fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<bool, String> {
+enum Step {
+    More,
+    Done,
+    /// The mapping skips errors, and its snapshot cannot be read; why.
+    Abandoned(String),
+}
+
+/// Why a snapshot cannot run until someone steps in, as opposed to a failure worth retrying.
+/// A mapping with no owner yet is not refused: it waits for one, whatever its `on_error`.
+fn snapshot_refused(m: &Mapping) -> Result<Option<String>, String> {
+    let Some(owner) = m.owner else {
+        return Ok(None);
+    };
+    if let Err(e) = owner_role(m) {
+        return Ok(Some(e));
+    }
+    let table = qualified(&m.source);
+    let Some(relid) = read_one::<pg_sys::Oid>(
+        "SELECT pg_catalog.to_regclass($1)::oid",
+        &[ServerText(&table).into()],
+    )?
+    else {
+        return Ok(Some(format!("table {} does not exist", m.source)));
+    };
+    let schema_usable = read_one::<bool>(
+        "SELECT pg_catalog.has_schema_privilege($1::oid, relnamespace, 'USAGE')
+           FROM pg_catalog.pg_class WHERE oid = $2::oid",
+        &[owner.into(), relid.into()],
+    )?;
+    if schema_usable == Some(false) || may_select(owner, relid)? == Some(false) {
+        return Ok(Some(format!("permission denied for table {}", m.source)));
+    }
+    Ok(primary_key_of(&m.source).err())
+}
+
+fn abandon_snapshot(m: &Mapping, why: &str) -> Result<(), String> {
+    dead_letter(m, r#"[{"lsn":"0/0","ch":{"op":"R"}}]"#, &format!("snapshot abandoned: {why}"));
+    Spi::run_with_args(
+        "UPDATE kafgres_cdc_mappings SET snapshot = 'failed', snapshot_finished_at = now()
+          WHERE mapping_name = $1",
+        &[ServerText(&m.name).into()],
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<Step, String> {
     let m = load_mapping(&st.name)?
         .ok_or_else(|| format!("mapping {:?} disappeared mid-snapshot", st.name))?;
+    if let Some(why) = snapshot_refused(&m)? {
+        if m.on_error == "stall" {
+            return Err(why);
+        }
+        abandon_snapshot(&m, &why)?;
+        return Ok(Step::Abandoned(why));
+    }
+    let (owner_oid, _, _) = owner_role(&m)?;
     let pk = primary_key_of(&st.source)?;
     let shape = shape_of(&st.source)?;
-    let (changes, last, n) = snapshot_page(&st.source, &pk, &shape, st.cursor.as_deref(), limit)?;
+    let mut saved_user = pg_sys::InvalidOid;
+    let mut saved_ctx = 0;
+    unsafe { pg_sys::GetUserIdAndSecContext(&mut saved_user, &mut saved_ctx) };
+    let page = crate::dbtx::atomically(
+        || {
+            let _as_owner = AsRole::enter(owner_oid);
+            snapshot_page(&st.source, &pk, &shape, st.cursor.as_deref(), limit)
+        },
+        |caught| caught.to_string(),
+    );
+    unsafe { pg_sys::SetUserIdAndSecContext(saved_user, saved_ctx) };
+    let (changes, last, n) = page?;
 
-    let appended = if n > 0 { render_and_produce(&m, &shape, &changes)?.1 } else { Appended::new() };
+    let appended = if n > 0 { render_and_produce(&m, None, &shape, &changes)?.1 } else { Appended::new() };
 
     // Short page means end of table: a full page ending at the last row looks like one with more behind it.
     let done = n < limit as i64;
@@ -1879,7 +2270,7 @@ fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<bool, String> {
                 &[ServerText(&st.name).into(), last.as_deref().map(ServerText).into(), done.into(), n.into()],
             )
             .map_err(|e| e.to_string())?;
-            Ok(done)
+            Ok(if done { Step::Done } else { Step::More })
         },
     )
 }
@@ -1887,7 +2278,7 @@ fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<bool, String> {
 fn load_mapping(name: &str) -> Result<Option<Mapping>, String> {
     Spi::connect(|client| {
         let rows = client.select(
-            "SELECT mapping_name, source_table, topic, value_expr, key_expr, filter_expr, on_error
+            "SELECT mapping_name, source_table, topic, value_expr, key_expr, filter_expr, on_error, owner::oid
                FROM kafgres_cdc_mappings WHERE mapping_name = $1",
             Some(1),
             &[ServerText(name).into()],
@@ -1901,7 +2292,9 @@ fn load_mapping(name: &str) -> Result<Option<Mapping>, String> {
                 key_expr: utf8(r.get::<Utf8Text>(5)?),
                 filter_expr: utf8(r.get::<Utf8Text>(6)?),
                 on_error: utf8(r.get::<Utf8Text>(7)?).unwrap_or_else(|| "skip".into()),
+                owner: r.get::<pg_sys::Oid>(8)?,
                 delivered: None,
+                snapshotting: false,
             }));
         }
         Ok(None)
@@ -1909,7 +2302,7 @@ fn load_mapping(name: &str) -> Result<Option<Mapping>, String> {
     .map_err(|e| e.to_string())
 }
 
-/// The drain is held while a snapshot runs, so a change cannot land before that key's older snapshot row.
+/// The drain is held while a snapshot makes progress, so a change cannot land before that key's older snapshot row.
 pub fn snapshot_outstanding() -> bool {
     Spi::get_one::<i64>(
         "SELECT (SELECT count(*) FROM kafgres_cdc_mappings
@@ -1921,49 +2314,62 @@ pub fn snapshot_outstanding() -> bool {
         > 0
 }
 
-pub fn snapshot_worker() -> Result<usize, String> {
+/// One step of the first snapshot that can take one. False when none can, and the drain may
+/// run: it holds back only the mappings still waiting for theirs.
+pub fn snapshot_worker() -> Result<bool, String> {
     use pgrx::bgworkers::BackgroundWorker;
 
     let pending = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
         crate::dbtx::atomically(pending_snapshots, |caught| caught.to_string())
     }))?;
-    let Some(st) = pending.into_iter().next() else {
-        return Ok(0);
-    };
-
     let limit = snapshot_batch_rows();
-    let name = st.name.clone();
-    let done = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
-        crate::dbtx::atomically(|| snapshot_step(&st, limit), |caught| caught.to_string())
-    }));
-    match done {
-        Ok(true) => {
-            log!("kafgres: CDC snapshot of mapping {name:?} complete");
-            Ok(1)
+    for st in pending {
+        let name = st.name.clone();
+        let stepped = BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
+            crate::dbtx::atomically(|| snapshot_step(&st, limit), |caught| caught.to_string())
+        }));
+        match stepped {
+            Ok(Step::Done) => log!("kafgres: CDC snapshot of mapping {name:?} complete"),
+            Ok(Step::More) => {}
+            Ok(Step::Abandoned(why)) => log!(
+                "kafgres: WARNING: CDC snapshot of mapping {name:?} abandoned: {why}. Once that \
+                 is fixed, start it again with kafgres_snapshot_mapping()"
+            ),
+            Err(e) => {
+                log!("kafgres: CDC snapshot of mapping {name:?} paused: {e}");
+                continue;
+            }
         }
-        Ok(false) => Ok(1),
-        Err(e) => {
-            log!("kafgres: CDC snapshot of mapping {name:?} paused: {e}");
-            Err(e)
-        }
+        return Ok(true);
     }
+    Ok(false)
 }
 
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_snapshot_mapping(mapping_name: &str) -> bool {
+    let caller_oid = unsafe { pg_sys::GetUserId() };
+    let caller_is_super = unsafe { pg_sys::superuser() };
+    let _owner_ctx = crate::acl::AsBootstrapSuperuser::enter();
     let Some(m) = load_mapping(mapping_name).unwrap_or_else(|e| error!("kafgres: {e}")) else {
         error!("kafgres: no such mapping {mapping_name:?}");
     };
+    if !caller_is_super {
+        refuse_unless_owner(mapping_name, caller_oid);
+    }
     primary_key_of(&m.source).unwrap_or_else(|e| error!("kafgres: {e}"));
 
-    Spi::run_with_args(
+    let marked = rows_changed(
         "UPDATE kafgres_cdc_mappings
             SET snapshot = 'pending', snapshot_cursor = NULL, snapshot_rows = 0,
                 snapshot_started_at = NULL, snapshot_finished_at = NULL
-          WHERE mapping_name = $1",
-        &[mapping_name.into()],
-    )
-    .unwrap_or_else(|e| error!("kafgres: {e}"));
+          WHERE mapping_name = $1 AND ($2 OR owner = $3)
+         RETURNING 1",
+        &[mapping_name.into(), caller_is_super.into(), caller_oid.into()],
+    );
+    if marked == 0 {
+        refuse_changed_owner(mapping_name);
+    }
     true
 }
 
@@ -2023,7 +2429,7 @@ fn kafgres_cdc_snapshot(max_batches: default!(i32, 10_000)) -> i64 {
         .ok()
         .flatten()
         .unwrap_or(0);
-        let done = snapshot_step(&st, limit).unwrap_or_else(|e| error!("kafgres: {e}"));
+        let step = snapshot_step(&st, limit).unwrap_or_else(|e| error!("kafgres: {e}"));
         let after = Spi::get_one_with_args::<i64>(
             "SELECT (SELECT snapshot_rows FROM kafgres_cdc_mappings WHERE mapping_name = $1)",
             &[ServerText(&st.name).into()],
@@ -2032,8 +2438,13 @@ fn kafgres_cdc_snapshot(max_batches: default!(i32, 10_000)) -> i64 {
         .flatten()
         .unwrap_or(0);
         total += after - before;
-        if done {
-            break;
+        match step {
+            Step::More => {}
+            Step::Done => break,
+            Step::Abandoned(why) => {
+                warning!("kafgres: snapshot of mapping {:?} abandoned: {why}", st.name);
+                break;
+            }
         }
     }
     total
@@ -2095,7 +2506,7 @@ mod tests {
     }
 
     fn run_of(body: &str, ends: Vec<(Pos, Option<u64>, usize)>) -> Run {
-        Run { cols: "[]".into(), body: body.into(), hold: None, last: ends.last().unwrap().0, ends }
+        Run { cols: "[]".into(), relid: None, body: body.into(), hold: None, last: ends.last().unwrap().0, ends }
     }
 
     #[test]
@@ -2123,12 +2534,13 @@ mod tests {
     #[test]
     fn a_plugin_row_yields_its_routing_fields() {
         let h: Head = serde_json::from_str(
-            r#"{"v":3,"op":"U","xid":7,"ts":5,"schema":"public","table":"t\"x",
+            r#"{"v":3,"op":"U","xid":7,"ts":5,"schema":"public","table":"t\"x","relid":16400,
                 "cols":[["id","integer"],["b","text"]],"new":{"id":"1"},"old":null}"#,
         )
         .unwrap();
         assert_eq!(h.op, "U");
         assert_eq!(h.table.as_deref(), Some("t\"x"));
+        assert_eq!(h.relid, Some(16400));
         let cols: Vec<(String, String)> = serde_json::from_str(h.cols.unwrap().get()).unwrap();
         assert_eq!(cols[1], ("b".to_string(), "text".to_string()));
         let b: Head = serde_json::from_str(r#"{"v":2,"op":"B","xid":7,"end":4294967296}"#).unwrap();

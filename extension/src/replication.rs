@@ -185,6 +185,7 @@ pub fn reconcile_epoch(
     &mut self,
     store: &mut dyn crate::storage::LogStore,
     want: &[(crate::storage::TopicId, String, i32, i64, i32)],
+    still_following: &impl Fn() -> Result<(), String>,
 ) -> Result<i64, String> {
     let mut topics: Vec<OffsetForLeaderTopic> = Vec::new();
     for (_topic_id, name, partition, _, epoch) in want {
@@ -234,6 +235,7 @@ pub fn reconcile_epoch(
                 .high_watermark(*topic_id, part.partition)
                 .map_err(|e| format!("replication: {e}"))?;
             if part.end_offset < ours {
+                still_following()?;
                 truncated += store
                     .truncate_to(*topic_id, part.partition, part.end_offset)
                     .map_err(|e| format!("replication: {e}"))?;
@@ -471,7 +473,7 @@ fn with_current_ends(store: &mut dyn crate::storage::LogStore, want: Want) -> Wa
 impl Follower {
     /// One round: reconcile epochs if this connection has not yet, then pull until the
     /// leader answers a Fetch with nothing or `ROUND_BUDGET` is spent. `still_following`
-    /// is consulted between fetches so a promotion ends the round at once. Returns the
+    /// is consulted before each truncation and between fetches so a promotion ends the round at once. Returns the
     /// number of batches applied; any error has already dropped the connection.
     ///
     /// The partition list is read in its own short transaction; the pulling is not in
@@ -494,14 +496,19 @@ impl Follower {
             return Ok(0);
         }
 
+        // Reconciled with the epoch of the local tail, not the leader_epoch the WAL replicated:
+        // a rejoined old primary's tail was written under its own epoch.
         let unreconciled: Want = want
             .iter()
             .filter(|(id, _, part, _, _)| !self.reconciled.contains(&(*id, *part)))
-            .cloned()
+            .map(|(id, name, part, end, epoch)| {
+                let local = store.last_batch_epoch(*id, *part).ok().flatten().unwrap_or(*epoch);
+                (*id, name.clone(), *part, *end, local)
+            })
             .collect();
         if !unreconciled.is_empty() {
             self.socket()?;
-            let cut = self.reconcile_epoch(&mut *store, &unreconciled)?;
+            let cut = self.reconcile_epoch(&mut *store, &unreconciled, &still_following)?;
             self.reconciled
                 .extend(unreconciled.iter().map(|(id, _, part, _, _)| (*id, *part)));
             if cut > 0 {
@@ -517,6 +524,7 @@ impl Follower {
             if pulled.is_empty() {
                 break;
             }
+            still_following()?;
             applied += apply(&mut *store, &pulled)?;
             still_following()?;
             if started.elapsed() >= ROUND_BUDGET {

@@ -15,12 +15,102 @@ mod pending;
 use super::pmeta;
 use pending::PendingRing;
 use super::{
-    FetchSlice, IsolationLevel, LogStore, RawBatch, RetentionPolicy, StoreError, StoreResult,
+    Claim, FetchSlice, IsolationLevel, LogStore, RawBatch, RetentionPolicy, StoreError, StoreResult,
     TopicId, TxnContext,
 };
 
+// Deferred physical partition drops for the current Postgres transaction.
+// `(topic, partition, subxid)` so a rolled-back subtransaction only cancels its own drops.
+thread_local! {
+    static PENDING_DROPS: std::cell::RefCell<Option<Vec<(TopicId, i32, pg_sys::SubTransactionId)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn defer_partition_drop(topic: TopicId, partition: i32) {
+    let subid = unsafe { pg_sys::GetCurrentSubTransactionId() };
+    let first = PENDING_DROPS.with(|p| {
+        let mut p = p.borrow_mut();
+        let first = p.is_none();
+        p.get_or_insert_with(Vec::new).push((topic, partition, subid));
+        first
+    });
+    if first {
+        pgrx::register_xact_callback(pgrx::PgXactCallbackEvent::Commit, || {
+            let drops = PENDING_DROPS.with(|p| p.borrow_mut().take());
+            if let Some(drops) = drops {
+                for (t, part, _) in drops {
+                    execute_partition_drop(t, part);
+                }
+            }
+        });
+        // The callbacks belong to this session, not to the prepared transaction: they would run
+        // on its next commit, whatever became of the drop.
+        pgrx::register_xact_callback(pgrx::PgXactCallbackEvent::PrePrepare, || {
+            if PENDING_DROPS.with(|p| p.borrow().as_ref().is_some_and(|d| !d.is_empty())) {
+                error!("a kafgres topic cannot be dropped in a prepared transaction");
+            }
+        });
+        pgrx::register_xact_callback(pgrx::PgXactCallbackEvent::Abort, || {
+            PENDING_DROPS.with(|p| p.borrow_mut().take());
+        });
+        pgrx::register_subxact_callback(pgrx::PgSubXactCallbackEvent::AbortSub, |aborted, _| {
+            PENDING_DROPS.with(|p| {
+                if let Some(list) = p.borrow_mut().as_mut() {
+                    list.retain(|&(_, _, s)| s != aborted);
+                }
+            });
+        });
+        // A released subtransaction's drops become its parent's, so the parent's rollback cancels them.
+        pgrx::register_subxact_callback(pgrx::PgSubXactCallbackEvent::CommitSub, |sub, parent| {
+            PENDING_DROPS.with(|p| {
+                if let Some(list) = p.borrow_mut().as_mut() {
+                    for entry in list.iter_mut().filter(|e| e.2 == sub) {
+                        entry.2 = parent;
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn execute_partition_drop(topic: TopicId, partition: i32) {
+    let dir = data_path(&partition_dir(topic, partition));
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log!("kafgres: failed to remove dropped partition {}: {e}", dir.display());
+        }
+    }
+    let _ = std::fs::remove_dir(log_root().join(topic.to_string()));
+    forget_position(topic, partition);
+}
+
+/// Drops what memory holds about a partition whose files are gone.
+fn forget_position(topic: TopicId, partition: i32) {
+    if let Some(plans) = PLANS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        plans.remove(&(topic, partition));
+    }
+    super::forget_cleaned(topic, partition);
+
+    {
+        let mut slots = SHARDS[shard_of(topic, partition)].exclusive();
+        for slot in slots.iter_mut() {
+            if slot.topic == topic && slot.partition == partition {
+                *slot = Slot::default();
+            }
+        }
+    }
+    if let Some(map) = HINTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&(topic, partition));
+    }
+    evict_active(topic, partition);
+}
+
 /// Under `$PGDATA` unless `kafgres.log_directory` says otherwise.
 const LOG_DIR: &str = "kafgres";
+
+/// In each partition directory: the database that created it. Topic ids are per database, so
+/// the same id in two databases names the same directory.
+const OWNER_MARKER: &str = ".database";
 
 /// Kafka's own filename convention: base offset, zero-padded to 20 digits.
 const OFFSET_DIGITS: usize = 20;
@@ -31,29 +121,31 @@ pub fn log_presence() -> Result<Option<String>, String> {
 }
 
 fn has_log_on_disk() -> Result<bool, String> {
-    fn any_segment(dir: &Path, depth: usize) -> Result<bool, String> {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-            let path = entry.path();
-            let meta = entry
-                .metadata()
-                .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-            if meta.is_dir() {
-                if depth > 0 && any_segment(&path, depth - 1)? {
-                    return Ok(true);
-                }
-            } else if meta.len() > 0 && path.extension().is_some_and(|x| x == "log") {
+    any_segment(&log_root(), 2)
+}
+
+/// Whether a non-empty `.log` is in `dir` or up to `depth` directories below it.
+fn any_segment(dir: &Path, depth: usize) -> Result<bool, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = entry
+            .metadata()
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            if depth > 0 && any_segment(&path, depth - 1)? {
                 return Ok(true);
             }
+        } else if meta.len() > 0 && path.extension().is_some_and(|x| x == "log") {
+            return Ok(true);
         }
-        Ok(false)
     }
-    any_segment(&log_root(), 2)
+    Ok(false)
 }
 
 /// Relative to the log root; `data_path` places it.
@@ -291,8 +383,9 @@ fn append_index_entry(slot: &mut Option<Vfd>, path: &Path, entry: &[u8], what: &
         }
     }
     let Some(vfd) = slot.as_mut() else { return };
+    // Over a partial entry left by a failed write, which would misalign every later one.
     let at = match vfd.size() {
-        Ok(n) => n,
+        Ok(n) => n - n % entry.len() as u64,
         Err(e) => {
             log!("kafgres: could not size {what} file (harmless, costs a scan): {e}");
             return;
@@ -300,6 +393,7 @@ fn append_index_entry(slot: &mut Option<Vfd>, path: &Path, entry: &[u8], what: &
     };
     if let Err(e) = vfd.write_all_at(entry, at) {
         log!("kafgres: could not write {what} entry (harmless, costs a scan): {e}");
+        let _ = vfd.truncate(at);
     }
 }
 
@@ -375,7 +469,7 @@ fn with_active<T>(
     if stale {
         map.remove(&(topic, partition));
         // Only here, not per append: walking the directory per write is a syscall per component.
-        ensure_dir(&data_path(&partition_dir(topic, partition)))?;
+        ensure_partition_dir(topic, partition)?;
         let log = Vfd::open(&data_path(&segment_path(topic, partition, base, "log")), true)?;
         // Whatever is on disk was written earlier; starting at zero would hand a whole
         // recovered segment to writeback on first append.
@@ -412,9 +506,10 @@ fn slot_for(slots: &mut [Slot; SLOTS_PER_SHARD], topic: TopicId, partition: i32)
         if slots[i].topic == topic && slots[i].partition == partition {
             return Ok(i);
         }
-        if slots[i].topic == 0 {
+        // Not the end of the search: a dropped partition leaves a hole, and a second slot
+        // would start without the open reservations the first one holds.
+        if slots[i].topic == 0 && free.is_none() {
             free = Some(i);
-            break;
         }
     }
 
@@ -709,6 +804,88 @@ fn ensure_dir(path: &Path) -> StoreResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn database_identity() -> String {
+    unsafe { format!("{}/{}", pg_sys::GetSystemIdentifier(), pg_sys::MyDatabaseId.to_u32()) }
+}
+
+/// The database a partition directory is marked with; `None` when it has no mark.
+fn marked_owner(dir: &Path) -> StoreResult<Option<String>> {
+    match std::fs::read(dir.join(OWNER_MARKER)) {
+        Ok(owner) => Ok(Some(String::from_utf8_lossy(&owner).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(StoreError::Io(format!("reading the owner of {}: {e}", dir.display()))),
+    }
+}
+
+fn mark_as_ours(dir: &Path) -> StoreResult<()> {
+    std::fs::write(dir.join(OWNER_MARKER), database_identity())
+        .map_err(|e| StoreError::Io(format!("cannot mark {}: {e}", dir.display())))
+}
+
+/// Creates and marks a partition's directory; false when it already exists, whose mark is
+/// left alone because it may be another database's.
+fn ensure_partition_dir(topic: TopicId, partition: i32) -> StoreResult<bool> {
+    let dir = data_path(&partition_dir(topic, partition));
+    if dir.is_dir() {
+        return Ok(false);
+    }
+    if let Some(parent) = dir.parent() {
+        ensure_dir(parent)?;
+    }
+    let c = CString::new(dir.as_os_str().as_encoded_bytes())
+        .map_err(|_| StoreError::Io(format!("path is not a C string: {}", dir.display())))?;
+    // Its own step, so that of two databases creating one directory only one gets it.
+    if unsafe { pg_sys::MakePGDirectory(c.as_ptr()) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            return Ok(false);
+        }
+        return Err(StoreError::Io(format!("cannot create {}: {e}", dir.display())));
+    }
+    if let Err(e) = mark_as_ours(&dir) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// The oid of the other database of this cluster a partition's files are marked with. A mark
+/// from another cluster was carried here by pg_upgrade or a restore, and is nobody's.
+fn marked_for_another(topic: TopicId, partition: i32) -> StoreResult<Option<i64>> {
+    let owner = marked_owner(&data_path(&partition_dir(topic, partition)))?;
+    let system = unsafe { pg_sys::GetSystemIdentifier() }.to_string();
+    Ok(owner
+        .filter(|o| *o != database_identity())
+        .as_deref()
+        .and_then(|o| o.split_once('/'))
+        .filter(|(s, _)| *s == system)
+        .and_then(|(_, oid)| oid.parse().ok()))
+}
+
+thread_local! {
+    /// Partitions this process has checked: topic ids are never reused, so once is enough.
+    static CHECKED_OWNER: std::cell::RefCell<std::collections::HashSet<(TopicId, i32)>> =
+        Default::default();
+}
+
+/// Call before changing a partition's files. Whether the other database still exists does not
+/// matter: only a broker start takes its files over (`claim_partition`), since it also raises
+/// the epoch and reconciles the log (I5).
+fn refuse_another_databases(topic: TopicId, partition: i32) -> StoreResult<()> {
+    if CHECKED_OWNER.with(|c| c.borrow().contains(&(topic, partition))) {
+        return Ok(());
+    }
+    if let Some(oid) = marked_for_another(topic, partition)? {
+        return Err(StoreError::Io(format!(
+            "{} belongs to another database (oid {oid}). If that one was dropped, restart to \
+             take the files over",
+            data_path(&partition_dir(topic, partition)).display()
+        )));
+    }
+    CHECKED_OWNER.with(|c| c.borrow_mut().insert((topic, partition)));
     Ok(())
 }
 
@@ -1089,10 +1266,17 @@ impl SegmentStore {
             }
 
             // Indexes first, as in Kafka: a crash must not leave old positions by the new log.
+            // A stale index left beside the shorter rewrite would read as a lost tail.
             for ext in ["index", "timeindex"] {
-                let _ = std::fs::remove_file(data_path(&segment_path(
-                    topic, partition, info.base, ext,
-                )));
+                let path = data_path(&segment_path(topic, partition, info.base, ext));
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(StoreError::Io(format!("removing {}: {e}", path.display())));
+                    }
+                }
             }
             if empty {
                 let _ = std::fs::remove_file(&final_path);
@@ -1135,6 +1319,7 @@ impl SegmentStore {
     /// One bounded pass of this partition's plan, starting one if warranted. Nothing at or
     /// above `stable_end` (the LSO) is mapped. Returns records removed.
     fn compact_pass(topic: TopicId, partition: i32, stable_end: i64) -> StoreResult<u64> {
+        refuse_another_databases(topic, partition)?;
         let limits = crate::config::compaction_limits(topic);
         let now = now_millis();
         let lag_cutoff = now - limits.min_compaction_lag_ms;
@@ -1411,6 +1596,39 @@ impl SegmentStore {
         last
     }
 
+    /// Truncate `.index` so no entry points at or past `valid_end` (or is out of order).
+    /// Called whenever recovery truncates the active `.log`.
+    fn truncate_index(topic: TopicId, partition: i32, base: i64, valid_end: u64) {
+        let path = data_path(&segment_path(topic, partition, base, "index"));
+        let Ok(vfd) = Vfd::open(&path, false) else {
+            return;
+        };
+        let size = vfd.size().unwrap_or(0);
+        let mut buf = [0u8; INDEX_ENTRY];
+        let mut at = 0u64;
+        let mut prev: Option<(i64, u64)> = None;
+        while at + INDEX_ENTRY as u64 <= size {
+            if vfd.read_at(&mut buf, at).unwrap_or(0) != INDEX_ENTRY {
+                break;
+            }
+            let rel = u32::from_be_bytes(buf[..4].try_into().expect("4 bytes")) as i64;
+            let pos = u32::from_be_bytes(buf[4..].try_into().expect("4 bytes")) as u64;
+            if pos >= valid_end {
+                break;
+            }
+            if let Some((pr, pp)) = prev {
+                if rel <= pr || pos <= pp {
+                    break;
+                }
+            }
+            prev = Some((rel, pos));
+            at += INDEX_ENTRY as u64;
+        }
+        if at < size {
+            let _ = vfd.truncate(at);
+        }
+    }
+
     fn read_index(
         topic: TopicId,
         partition: i32,
@@ -1426,6 +1644,7 @@ impl SegmentStore {
         let mut out = Vec::new();
         let mut buf = [0u8; INDEX_ENTRY];
         let mut at = 0u64;
+        let mut prev: Option<(i64, u64)> = None;
         while at + INDEX_ENTRY as u64 <= size {
             if vfd.read_at(&mut buf, at).unwrap_or(0) != INDEX_ENTRY {
                 break;
@@ -1435,6 +1654,12 @@ impl SegmentStore {
             if pos >= data_end {
                 break;
             }
+            if let Some((pr, pp)) = prev {
+                if rel <= pr || pos <= pp {
+                    break;
+                }
+            }
+            prev = Some((rel, pos));
             out.push((base + rel, pos));
             at += INDEX_ENTRY as u64;
         }
@@ -1468,20 +1693,27 @@ impl SegmentStore {
                 } else {
                     vfd.size()?
                 };
-                let mut pos = hints
+                let hint = hints
                     .get(base)
-                    .and_then(|entries| entries.iter().rev().find(|(b, _)| *b <= from).map(|(_, p)| *p))
-                    .unwrap_or(0);
+                    .and_then(|entries| entries.iter().rev().find(|(b, _)| *b <= from).copied())
+                    .filter(|(_, p)| *p > 0);
+                let mut pos = hint.map_or(0, |(_, p)| p);
+                let mut hinted_base = hint.map(|(b, _)| b);
                 let mut header = [0u8; records::RECORD_BATCH_OVERHEAD];
                 while pos + header.len() as u64 <= data_end {
                     if vfd.read_at(&mut header, pos)? != header.len() {
                         break;
                     }
-                    let Some(BatchSpan { total, base: batch_base, last: batch_last }) =
-                        batch_span(&header, pos, data_end)
-                    else {
+                    let span = batch_span(&header, pos, data_end)
+                        .filter(|s| hinted_base.is_none_or(|b| b == s.base));
+                    let Some(BatchSpan { total, base: batch_base, last: batch_last }) = span else {
+                        if hinted_base.take().is_some() {
+                            pos = 0;
+                            continue;
+                        }
                         break;
                     };
+                    hinted_base = None;
                     if batch_base >= ceiling {
                         return Ok(None);
                     }
@@ -1489,6 +1721,9 @@ impl SegmentStore {
                         return Ok(Some(batch_base));
                     }
                     pos += total;
+                }
+                if *base != st.active_base && pos + header.len() as u64 > data_end {
+                    sealed_end_intact(topic, partition, *base, pos, data_end, &path)?;
                 }
             }
             Ok(None)
@@ -1604,6 +1839,9 @@ impl SegmentStore {
             );
             vfd.truncate(pos)?;
         }
+        // Keep `.index` consistent with the recovered `.log` length so stale entries cannot
+        // survive past the cut and misdirect Fetch after the segment rolls.
+        Self::truncate_index(topic, partition, base, pos);
         Ok((index, pos, next_offset, max_timestamp))
     }
 
@@ -1667,6 +1905,9 @@ impl SegmentStore {
             let closing_base = st.active_base;
             let closing_bytes = st.active_bytes;
             with_active(topic, partition, closing_base, generation, |a| {
+                // Trim any trailing garbage from a previous failed write (e.g. ENOSPC)
+                // before sealing the segment so compaction and readers see clean EOF.
+                let _ = a.log.truncate(closing_bytes);
                 a.log
                     .writeback(a.writeback_from, closing_bytes.saturating_sub(a.writeback_from));
                 a.log.sync()?;
@@ -1704,7 +1945,12 @@ impl SegmentStore {
         };
 
         with_active(topic, partition, active_base, generation, |a| {
-            a.log.write_all_at(bytes, pos)?;
+            if let Err(e) = a.log.write_all_at(bytes, pos) {
+                // Trim any partial bytes written before ENOSPC/EIO so the active segment
+                // does not carry trailing garbage past `st.active_bytes`.
+                let _ = a.log.truncate(pos);
+                return Err(e);
+            }
             let end = pos + bytes.len() as u64;
             if end.saturating_sub(a.writeback_from) >= WRITEBACK_BYTES {
                 a.log.writeback(a.writeback_from, end - a.writeback_from);
@@ -1781,6 +2027,7 @@ impl SegmentStore {
     }
 
     fn reclaim(&mut self, topic: TopicId, partition: i32, offset: i64) -> StoreResult<u64> {
+        refuse_another_databases(topic, partition)?;
         let start = pmeta::log_start_offset(topic, partition)?;
         let target = offset.max(start);
 
@@ -1877,6 +2124,160 @@ impl SegmentStore {
 
 }
 
+impl SegmentStore {
+    /// `following`: on behalf of a follower, so refused once this node has been promoted.
+    fn truncate_log(
+        topic: TopicId,
+        partition: i32,
+        offset: i64,
+        following: bool,
+    ) -> StoreResult<i64> {
+        if let Some(plans) = PLANS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            plans.remove(&(topic, partition));
+        }
+        super::forget_cleaned(topic, partition);
+        let bases = Self::segment_bases(topic, partition)?;
+        let removed = Self::with_slot(topic, partition, |st, hints| {
+            // Under the shard lock, as in `append_replicated`: a promoted node's appends take
+            // it too, so none can land between this check and the cut.
+            if following && !unsafe { pg_sys::RecoveryInProgress() } {
+                return Err(StoreError::Io(
+                    "cannot truncate to match the leader: node is no longer in recovery"
+                        .to_string(),
+                ));
+            }
+            if offset >= st.next_offset {
+                return Ok(0); // Nothing above it; not divergence.
+            }
+            let removed = st.next_offset - offset;
+
+            // Whether any segment survived far enough to be cut in place.
+            let mut truncated_in_place = false;
+
+            for base in bases.iter().rev() {
+                if *base >= offset {
+                    let p = data_path(&segment_path(topic, partition, *base, "log"));
+                    let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::remove_file(
+                        data_path(&segment_path(topic, partition, *base, "index")),
+                    );
+                    let _ = std::fs::remove_file(
+                        data_path(&segment_path(topic, partition, *base, "timeindex")),
+                    );
+                    hints.remove(base);
+                    continue;
+                }
+
+                let path = data_path(&segment_path(topic, partition, *base, "log"));
+                let vfd = Vfd::open(&path, false)?;
+                let size = vfd.size()?;
+                let mut pos = 0u64;
+                let mut cut = size;
+                let mut header = [0u8; records::RECORD_BATCH_OVERHEAD];
+                while pos + header.len() as u64 <= size {
+                    if vfd.read_at(&mut header, pos)? != header.len() {
+                        break;
+                    }
+                    let length = i32::from_be_bytes(
+                        header[records::LENGTH_OFFSET..records::LENGTH_OFFSET + 4]
+                            .try_into()
+                            .expect("4 bytes"),
+                    );
+                    if length <= 0 {
+                        break;
+                    }
+                    let batch_base = i64::from_be_bytes(
+                        header[records::BASE_OFFSET_OFFSET..records::BASE_OFFSET_OFFSET + 8]
+                            .try_into()
+                            .expect("8 bytes"),
+                    );
+                    if batch_base >= offset {
+                        cut = pos;
+                        break;
+                    }
+                    pos += records::LENGTH_OFFSET as u64 + 4 + length as u64;
+                }
+                vfd.truncate(cut)?;
+                // The retained prefix's max, recomputed: a stale value would poison the next index entry's
+                st.max_timestamp_so_far = i64::MIN;
+                st.max_timestamp_offset = -1;
+                st.time_indexed_ts = i64::MIN;
+                let mut scan = 0u64;
+                let mut hdr = [0u8; records::RECORD_BATCH_OVERHEAD];
+                while scan + hdr.len() as u64 <= cut {
+                    if vfd.read_at(&mut hdr, scan)? != hdr.len() {
+                        break;
+                    }
+                    let len = i32::from_be_bytes(
+                        hdr[records::LENGTH_OFFSET..records::LENGTH_OFFSET + 4]
+                            .try_into()
+                            .expect("4 bytes"),
+                    );
+                    if len <= 0 {
+                        break;
+                    }
+                    if let Some(ts) = max_timestamp_of(&hdr) {
+                        if ts > st.max_timestamp_so_far {
+                            let first = i64::from_be_bytes(
+                                hdr[records::BASE_OFFSET_OFFSET..records::BASE_OFFSET_OFFSET + 8]
+                                    .try_into()
+                                    .expect("8 bytes"),
+                            );
+                            st.max_timestamp_so_far = ts;
+                            st.max_timestamp_offset = first + last_offset_delta_of(&hdr);
+                        }
+                    }
+                    scan += records::LENGTH_OFFSET as u64 + 4 + len as u64;
+                }
+                // Both indexes may name positions beyond the cut; the segment refills with different
+                let _ = std::fs::remove_file(
+                    data_path(&segment_path(topic, partition, *base, "index")),
+                );
+                let _ = std::fs::remove_file(
+                    data_path(&segment_path(topic, partition, *base, "timeindex")),
+                );
+                hints.remove(base);
+                st.active_base = *base;
+                st.active_bytes = cut;
+                // A truncation is a byte-layout change, so it takes the same generation bump a
+                // compaction rewrite takes: other processes hold hints past the cut, and this
+                // process holds open descriptors for the index files removed just above.
+                st.layout_generation = st.layout_generation.wrapping_add(1);
+                truncated_in_place = true;
+                break;
+            }
+
+            if !truncated_in_place {
+                // Every base was at or above the cut, so the loop unlinked all of them. Without
+                // this the next append writes into a zero-filled prefix the first scan stops
+                // on, or into the unlinked inode this process still holds open.
+                st.active_base = offset;
+                st.active_bytes = 0;
+                st.max_timestamp_so_far = i64::MIN;
+                st.max_timestamp_offset = -1;
+                st.time_indexed_ts = i64::MIN;
+                st.layout_generation = st.layout_generation.wrapping_add(1);
+            }
+
+            st.next_offset = offset;
+            // Everything is dirty again.
+            st.compact_cursor = 0;
+            log!(
+                "kafgres: truncated {topic}/{partition} to offset {offset}, discarding \
+                 {removed} record slot(s) this node held and the leader did not"
+            );
+            Ok(removed)
+        })?;
+
+        // The archive's record is now false: a row saying base N was archived vouches for bytes.
+        // Not on a follower: the primary owns the archive table, and a standby cannot write it.
+        if !following {
+            crate::archive::forget_from(topic, partition, offset).map_err(StoreError::Io)?;
+        }
+        Ok(removed)
+    }
+}
+
 /// A compaction rewrite in progress, named per process.
 fn compacting_path(topic: TopicId, partition: i32, base: i64) -> PathBuf {
     let ext = format!("log.compacting.{}", std::process::id());
@@ -1953,6 +2354,44 @@ pub fn migrate_time_indexes() -> std::io::Result<usize> {
     std::fs::create_dir_all(&root)?;
     std::fs::write(&marker, b"")?;
     Ok(removed)
+}
+
+/// A sealed segment was fsynced whole at roll and compaction swaps in a whole rewrite with
+/// its index removed, so a scan that ends short of the file, or before a position its own
+/// index names, has lost its tail. Truncation within the last index interval and on a batch
+/// boundary looks like a compacted tail and goes unseen. An index that is not whole entries
+/// was misaligned by a partial write, so its last bytes name no position.
+fn sealed_end_intact(
+    topic: TopicId,
+    partition: i32,
+    base: i64,
+    end: u64,
+    data_end: u64,
+    path: &Path,
+) -> StoreResult<()> {
+    let indexed_past_end = || -> Option<u64> {
+        let index = Vfd::open(&data_path(&segment_path(topic, partition, base, "index")), false).ok()?;
+        let size = index.size().ok()?;
+        if size % INDEX_ENTRY as u64 != 0 {
+            return None;
+        }
+        let last = size.checked_sub(INDEX_ENTRY as u64)?;
+        let mut entry = [0u8; INDEX_ENTRY];
+        if index.read_at(&mut entry, last).ok()? != INDEX_ENTRY {
+            return None;
+        }
+        let pos = u32::from_be_bytes(entry[4..].try_into().ok()?) as u64;
+        (pos >= data_end).then_some(pos)
+    };
+    let why = if end != data_end {
+        format!("its scan ended at byte {end} of {data_end}, not on a batch boundary at its end")
+    } else if let Some(pos) = indexed_past_end() {
+        format!("its index names position {pos}, past its {data_end} bytes")
+    } else {
+        return Ok(());
+    };
+    log!("kafgres: sealed segment {} has lost its tail: {why}", path.display());
+    Err(StoreError::CorruptBatch)
 }
 
 /// A batch's byte length and the offsets it spans.
@@ -2048,6 +2487,8 @@ impl LogStore for SegmentStore {
         batch: RawBatch,
         _txn: Option<&TxnContext>,
     ) -> StoreResult<i64> {
+        super::fence::check(topic, partition)?;
+        refuse_another_databases(topic, partition)?;
         // The epoch is taken from the slot under the same lock that hands out the offset, so the
         let seed = self.leader_epoch(topic, partition)?;
         // Read before the lock (SPI is not allowed under it) and cached: a roll threshold need not
@@ -2071,6 +2512,7 @@ impl LogStore for SegmentStore {
         max_bytes: usize,
         isolation: IsolationLevel,
     ) -> StoreResult<FetchSlice> {
+        super::fence::check(topic, partition)?;
         let log_start = self.log_start_offset(topic, partition)?;
         let high_watermark = self.high_watermark(topic, partition)?;
         let lso = self.last_stable_offset_impl(topic, partition)?;
@@ -2105,7 +2547,7 @@ impl LogStore for SegmentStore {
                     }
                     IsolationLevel::ReadUncommitted => (None, ceiling),
                 };
-                Self::with_slot(topic, partition, |st, hints| {
+                let scanned = Self::with_slot(topic, partition, |st, hints| {
                     let mut bases = bases_on_disk.clone();
                     bases.sort_unstable();
                     let mut reclaimed: Vec<i64> = Vec::new();
@@ -2134,23 +2576,45 @@ impl LogStore for SegmentStore {
                             vfd.size()?
                         };
 
-                        let mut pos = hints
+                        let hint = hints
                             .get(base)
-                            .and_then(|entries| {
-                                entries.iter().rev().find(|(b, _)| *b <= next).map(|(_, p)| *p)
-                            })
-                            .unwrap_or(0);
+                            .and_then(|entries| entries.iter().rev().find(|(b, _)| *b <= next).copied())
+                            .filter(|(_, p)| *p > 0);
+                        let mut pos = hint.map_or(0, |(_, p)| p);
+                        // A hint names the batch it points at: one pointing at a later valid
+                        // batch would otherwise skip the batches between.
+                        let mut hinted_base = hint.map(|(b, _)| b);
 
                         let mut header = [0u8; records::RECORD_BATCH_OVERHEAD];
                         while pos + header.len() as u64 <= data_end {
                             if vfd.read_at(&mut header, pos)? != header.len() {
                                 break;
                             }
-                            let Some(BatchSpan { total, base: batch_base, last: batch_last }) =
-                                batch_span(&header, pos, data_end)
+                            let span = batch_span(&header, pos, data_end)
+                                .filter(|s| hinted_base.is_none_or(|b| b == s.base));
+                            let Some(BatchSpan { total, base: batch_base, last: batch_last }) = span
                             else {
+                                if hinted_base.take().is_some() {
+                                    // A stale or misaligned index hint must not skip the segment;
+                                    // fall back to a linear scan from offset 0.
+                                    log!(
+                                        "kafgres: ignoring bad index hint at pos {pos} in {}; \
+                                         falling back to linear scan",
+                                        path.display()
+                                    );
+                                    pos = 0;
+                                    continue;
+                                }
+                                if *base != st.active_base {
+                                    log!(
+                                        "kafgres: corrupt batch header at pos {pos} in sealed segment {}",
+                                        path.display()
+                                    );
+                                    return Err(StoreError::CorruptBatch);
+                                }
                                 break;
                             };
+                            hinted_base = None;
 
                             // Wholly below the request; the batch containing `offset` is kept whole (the consumer
                             if batch_last < offset {
@@ -2214,12 +2678,24 @@ impl LogStore for SegmentStore {
                                 return Ok(());
                             }
                         }
+                        // Read to the end of a sealed segment: the records after `next` must
+                        // be in the next one, not lost from this one's tail.
+                        if *base != st.active_base && pos + header.len() as u64 > data_end {
+                            sealed_end_intact(topic, partition, *base, pos, data_end, &path)?;
+                        }
                     }
                     for b in reclaimed {
                         hints.remove(&b);
                     }
                     Ok(())
-                })?;
+                });
+                // Damage past what was already read is the next fetch's error, which starts at
+                // it: failing this one would withhold the good batches before it.
+                if let Err(e) = scanned {
+                    if out.is_empty() {
+                        return Err(e);
+                    }
+                }
                 // Nothing below the lowered ceiling (a compacted log is sparse): resume at the
                 // next batch, not the next window of markers, which may all be stale.
                 if out.is_empty() && limit < ceiling {
@@ -2240,10 +2716,14 @@ impl LogStore for SegmentStore {
 
             // Kafka's aborts, scoped to what this response returned: bounding by the ceiling rather
             if matches!(isolation, IsolationLevel::ReadCommitted) {
+                let first_last = super::first_batch_last_offset(&out).unwrap_or(offset).max(offset);
                 let (listed, cut) =
-                    pmeta::aborted_txns(topic, partition, offset, next.max(offset + 1))?;
+                    pmeta::aborted_txns(topic, partition, offset, next.max(offset + 1), first_last)?;
                 aborted.extend(listed);
                 aborted_cut_at = cut;
+                if let Some(cut) = aborted_cut_at {
+                    next = super::truncate_batches_at(&mut out, cut).unwrap_or(next);
+                }
             }
         }
 
@@ -2272,6 +2752,7 @@ impl LogStore for SegmentStore {
         }
 
         // The earliest offset whose timestamp is at or after `timestamp` — what `offsetsForTimes`
+        let log_start = self.log_start_offset(topic, partition)?;
         let bases_on_disk = Self::segment_bases(topic, partition)?;
         Self::with_slot(topic, partition, |st, hints| {
             let mut bases = bases_on_disk;
@@ -2307,6 +2788,16 @@ impl LogStore for SegmentStore {
                     {
                         break;
                     }
+                    let batch_base = i64::from_be_bytes(
+                        header[records::BASE_OFFSET_OFFSET..records::BASE_OFFSET_OFFSET + 8]
+                            .try_into()
+                            .expect("8 bytes"),
+                    );
+                    let batch_last = batch_base + last_offset_delta_of(&header);
+                    if batch_last < log_start {
+                        pos += records::LENGTH_OFFSET as u64 + 4 + length as u64;
+                        continue;
+                    }
                     let max_ts = i64::from_be_bytes(
                         header[records::MAX_TIMESTAMP_OFFSET..records::MAX_TIMESTAMP_OFFSET + 8]
                             .try_into()
@@ -2320,10 +2811,13 @@ impl LogStore for SegmentStore {
                                 path.display()
                             )));
                         }
-                        return Ok(super::first_at_or_after(
+                        if let Some(found) = super::first_at_or_after(
                             kafgres_codec::bytes::Bytes::from(body),
                             timestamp,
-                        ));
+                            log_start,
+                        ) {
+                            return Ok(Some(found));
+                        }
                     }
                     pos += records::LENGTH_OFFSET as u64 + 4 + length as u64;
                 }
@@ -2458,9 +2952,6 @@ impl LogStore for SegmentStore {
             if slots[i].topic == topic && slots[i].partition == partition {
                 return Ok(Some(slots[i].pending_floor()));
             }
-            if slots[i].topic == 0 {
-                break;
-            }
         }
         Ok(None)
     }
@@ -2476,9 +2967,6 @@ impl LogStore for SegmentStore {
             let i = (start + probe) % SLOTS_PER_SHARD;
             if slots[i].topic == topic && slots[i].partition == partition {
                 return Ok(Some(slots[i].next_offset));
-            }
-            if slots[i].topic == 0 {
-                break;
             }
         }
         Ok(None)
@@ -2523,6 +3011,10 @@ impl LogStore for SegmentStore {
         }
         let mut dropped = 0;
         for partition in pmeta::partitions(topic)? {
+            // Not an error, which would keep the topic's other partitions from being reclaimed.
+            if marked_for_another(topic, partition)?.is_some() {
+                continue;
+            }
             let infos = Self::segment_infos(topic, partition)?;
             let cutoff = Self::retention_cutoff(&infos, policy);
             dropped += self.reclaim(topic, partition, cutoff)?;
@@ -2532,38 +3024,77 @@ impl LogStore for SegmentStore {
 
     fn create_partition(&mut self, topic: TopicId, partition: i32, epoch: i32) -> StoreResult<()> {
         pmeta::create_partition(topic, partition, epoch)?;
-        ensure_dir(&data_path(&partition_dir(topic, partition)))
+        if ensure_partition_dir(topic, partition)? {
+            // Another database's topic of this id may have left its position behind.
+            forget_position(topic, partition);
+            return Ok(());
+        }
+        // Topic ids are per database, so an existing directory may hold another's log.
+        let dir = data_path(&partition_dir(topic, partition));
+        let ours = |dir: &Path| {
+            marked_owner(dir).map(|o| o.as_deref() == Some(&database_identity()))
+        };
+        if ours(&dir)? {
+            return Ok(());
+        }
+        // An empty one beside a partition of ours is left from an addition that rolled back.
+        if partition > 0
+            && ours(&data_path(&partition_dir(topic, 0)))?
+            && marked_for_another(topic, partition)?.is_none()
+            && !any_segment(&dir, 0).map_err(StoreError::Io)?
+        {
+            return mark_as_ours(&dir);
+        }
+        Err(StoreError::Io(format!(
+            "{} already exists and is not recorded as this database's. Check \
+             kafgres.database: one log directory serves one database. If the files are left \
+             over, move them away",
+            dir.display()
+        )))
+    }
+
+    fn claim_partition(&mut self, topic: TopicId, partition: i32) -> StoreResult<Claim> {
+        let dir = data_path(&partition_dir(topic, partition));
+        // Created if missing, so that no other database can take the name first.
+        match ensure_partition_dir(topic, partition).and_then(|_| marked_owner(&dir)) {
+            Ok(owner) if owner.as_deref() == Some(&database_identity()) => return Ok(Claim::Held),
+            Ok(_) => {}
+            // A full or failing disk must not keep the node from serving its other partitions.
+            Err(e) => {
+                log!("kafgres: WARNING: could not check the owner of {}: {e}", dir.display());
+                return Ok(Claim::Held);
+            }
+        }
+        if let Some(oid) = marked_for_another(topic, partition)? {
+            let exists = crate::fresh::one::<bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE oid::bigint = $1)",
+                &[oid.into()],
+            )
+            .map_err(|e| StoreError::Io(e.to_string()))?;
+            if exists != Some(false) {
+                return Ok(Claim::Another);
+            }
+        }
+        if let Err(e) = mark_as_ours(&dir) {
+            log!("kafgres: WARNING: {e}");
+            return Ok(Claim::Held);
+        }
+        Ok(Claim::Taken)
     }
 
     fn drop_partition(&mut self, topic: TopicId, partition: i32) -> StoreResult<()> {
         pmeta::drop_partition(topic, partition)?;
-        let dir = data_path(&partition_dir(topic, partition));
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(StoreError::Io(format!("remove {}: {e}", dir.display())));
-            }
+        if marked_for_another(topic, partition)?.is_some() {
+            log!(
+                "kafgres: WARNING: kept {}, which belongs to another database",
+                data_path(&partition_dir(topic, partition)).display()
+            );
+            return Ok(());
         }
-        // And the topic directory once its last partition is gone; `remove_dir` failing with
-        let _ = std::fs::remove_dir(log_root().join(topic.to_string()));
-
-        if let Some(plans) = PLANS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            plans.remove(&(topic, partition));
-        }
-        super::forget_cleaned(topic, partition);
-
-        // Free the shared slot, or the partition keeps its append position across a
-        {
-            let mut slots = SHARDS[shard_of(topic, partition)].exclusive();
-            for slot in slots.iter_mut() {
-                if slot.topic == topic && slot.partition == partition {
-                    *slot = Slot::default();
-                }
-            }
-        }
-        if let Some(map) = HINTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            map.remove(&(topic, partition));
-        }
-        evict_active(topic, partition);
+        // Defer filesystem removal and shared-memory eviction until the surrounding Postgres
+        // transaction commits. If the transaction rolls back (e.g. a lock timeout on
+        // DeleteTopics), the partition directory and shared-memory slot stay intact.
+        defer_partition_drop(topic, partition);
         Ok(())
     }
 
@@ -2645,143 +3176,13 @@ impl LogStore for SegmentStore {
         batch: RawBatch,
         reserve: bool,
     ) -> StoreResult<(i64, i64)> {
+        super::fence::check(topic, partition)?;
         self.append_pending_impl(topic, partition, batch, reserve)
     }
 
     /// The only place committed records are deliberately destroyed: a leader's
     fn truncate_to(&mut self, topic: TopicId, partition: i32, offset: i64) -> StoreResult<i64> {
-        if let Some(plans) = PLANS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            plans.remove(&(topic, partition));
-        }
-        super::forget_cleaned(topic, partition);
-        let bases = Self::segment_bases(topic, partition)?;
-        let removed = Self::with_slot(topic, partition, |st, hints| {
-            if offset >= st.next_offset {
-                return Ok(0); // Nothing above it; not divergence.
-            }
-            let removed = st.next_offset - offset;
-
-            // Whether any segment survived far enough to be cut in place.
-            let mut truncated_in_place = false;
-
-            for base in bases.iter().rev() {
-                if *base >= offset {
-                    let p = data_path(&segment_path(topic, partition, *base, "log"));
-                    let _ = std::fs::remove_file(&p);
-                    let _ = std::fs::remove_file(
-                        data_path(&segment_path(topic, partition, *base, "index")),
-                    );
-                    let _ = std::fs::remove_file(
-                        data_path(&segment_path(topic, partition, *base, "timeindex")),
-                    );
-                    hints.remove(base);
-                    continue;
-                }
-
-                let path = data_path(&segment_path(topic, partition, *base, "log"));
-                let vfd = Vfd::open(&path, false)?;
-                let size = vfd.size()?;
-                let mut pos = 0u64;
-                let mut cut = size;
-                let mut header = [0u8; records::RECORD_BATCH_OVERHEAD];
-                while pos + header.len() as u64 <= size {
-                    if vfd.read_at(&mut header, pos)? != header.len() {
-                        break;
-                    }
-                    let length = i32::from_be_bytes(
-                        header[records::LENGTH_OFFSET..records::LENGTH_OFFSET + 4]
-                            .try_into()
-                            .expect("4 bytes"),
-                    );
-                    if length <= 0 {
-                        break;
-                    }
-                    let batch_base = i64::from_be_bytes(
-                        header[records::BASE_OFFSET_OFFSET..records::BASE_OFFSET_OFFSET + 8]
-                            .try_into()
-                            .expect("8 bytes"),
-                    );
-                    if batch_base >= offset {
-                        cut = pos;
-                        break;
-                    }
-                    pos += records::LENGTH_OFFSET as u64 + 4 + length as u64;
-                }
-                vfd.truncate(cut)?;
-                // The retained prefix's max, recomputed: a stale value would poison the next index entry's
-                st.max_timestamp_so_far = i64::MIN;
-                st.max_timestamp_offset = -1;
-                st.time_indexed_ts = i64::MIN;
-                let mut scan = 0u64;
-                let mut hdr = [0u8; records::RECORD_BATCH_OVERHEAD];
-                while scan + hdr.len() as u64 <= cut {
-                    if vfd.read_at(&mut hdr, scan)? != hdr.len() {
-                        break;
-                    }
-                    let len = i32::from_be_bytes(
-                        hdr[records::LENGTH_OFFSET..records::LENGTH_OFFSET + 4]
-                            .try_into()
-                            .expect("4 bytes"),
-                    );
-                    if len <= 0 {
-                        break;
-                    }
-                    if let Some(ts) = max_timestamp_of(&hdr) {
-                        if ts > st.max_timestamp_so_far {
-                            let first = i64::from_be_bytes(
-                                hdr[records::BASE_OFFSET_OFFSET..records::BASE_OFFSET_OFFSET + 8]
-                                    .try_into()
-                                    .expect("8 bytes"),
-                            );
-                            st.max_timestamp_so_far = ts;
-                            st.max_timestamp_offset = first + last_offset_delta_of(&hdr);
-                        }
-                    }
-                    scan += records::LENGTH_OFFSET as u64 + 4 + len as u64;
-                }
-                // Both indexes may name positions beyond the cut; the segment refills with different
-                let _ = std::fs::remove_file(
-                    data_path(&segment_path(topic, partition, *base, "index")),
-                );
-                let _ = std::fs::remove_file(
-                    data_path(&segment_path(topic, partition, *base, "timeindex")),
-                );
-                hints.remove(base);
-                st.active_base = *base;
-                st.active_bytes = cut;
-                // A truncation is a byte-layout change, so it takes the same generation bump a
-                // compaction rewrite takes: other processes hold hints past the cut, and this
-                // process holds open descriptors for the index files removed just above.
-                st.layout_generation = st.layout_generation.wrapping_add(1);
-                truncated_in_place = true;
-                break;
-            }
-
-            if !truncated_in_place {
-                // Every base was at or above the cut, so the loop unlinked all of them. Without
-                // this the next append writes into a zero-filled prefix the first scan stops
-                // on, or into the unlinked inode this process still holds open.
-                st.active_base = offset;
-                st.active_bytes = 0;
-                st.max_timestamp_so_far = i64::MIN;
-                st.max_timestamp_offset = -1;
-                st.time_indexed_ts = i64::MIN;
-                st.layout_generation = st.layout_generation.wrapping_add(1);
-            }
-
-            st.next_offset = offset;
-            // Everything is dirty again.
-            st.compact_cursor = 0;
-            log!(
-                "kafgres: truncated {topic}/{partition} to offset {offset}, discarding \
-                 {removed} record slot(s) this node held and the leader did not"
-            );
-            Ok(removed)
-        })?;
-
-        // The archive's record is now false: a row saying base N was archived vouches for bytes
-        crate::archive::forget_from(topic, partition, offset).map_err(StoreError::Io)?;
-        Ok(removed)
+        Self::truncate_log(topic, partition, offset, true)
     }
 
     fn append_replicated(
@@ -2799,6 +3200,13 @@ impl LogStore for SegmentStore {
         drop(view);
 
         Self::with_slot(topic, partition, |st, hints| {
+            // Re-check recovery state under the shard lock so a late in-flight follower reply
+            // cannot splice old-epoch batches into a newly promoted primary's log.
+            if !unsafe { pgrx::pg_sys::RecoveryInProgress() } {
+                return Err(StoreError::Io(
+                    "cannot apply replicated batch: node is no longer in recovery".to_string(),
+                ));
+            }
             if st.next_offset != expected_base {
                 return Err(StoreError::Io(format!(
                     "replication position moved: caller expected log end {expected_base}, \
@@ -2821,6 +3229,165 @@ impl LogStore for SegmentStore {
         })
     }
 
+    /// Only what was last changed before the server started: a topic being created now has
+    /// its directory before its catalog row commits. And only what this database
+    /// created: after a wrong `kafgres.database`, the catalog lists none of the real topics.
+    fn sweep_orphans(&mut self) -> StoreResult<usize> {
+        if unsafe { pg_sys::RecoveryInProgress() } {
+            return Ok(0);
+        }
+        let started_ms: i64 = Spi::get_one(
+            "SELECT (extract(epoch FROM pg_postmaster_start_time()) * 1000)::bigint",
+        )
+        .map_err(|e| StoreError::Io(e.to_string()))?
+        .unwrap_or(0);
+        let known: std::collections::HashSet<(i64, i64)> = Spi::connect(|client| {
+            let mut out = std::collections::HashSet::new();
+            for row in client.select(
+                "SELECT t.topic_id::bigint, p.partition::bigint
+                   FROM kafgres_topics t LEFT JOIN kafgres_partitions p USING (topic_id)",
+                None,
+                &[],
+            )? {
+                let topic = row.get::<i64>(1)?.unwrap_or(-1);
+                out.insert((topic, -1));
+                if let Some(p) = row.get::<i64>(2)? {
+                    out.insert((topic, p));
+                }
+            }
+            Ok::<_, pgrx::spi::Error>(out)
+        })
+        .map_err(|e| StoreError::Io(e.to_string()))?;
+
+        let before_start = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|d| (d.as_millis() as i64) < started_ms)
+        };
+        let numbered = |root: &Path| -> Vec<(i64, PathBuf)> {
+            std::fs::read_dir(root)
+                .map(|entries| {
+                    entries
+                        .filter_map(|e| e.ok())
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                        .filter_map(|e| Some((e.file_name().to_str()?.parse::<i64>().ok()?, e.path())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let me = database_identity();
+        let (mut removed, mut kept) = (0, 0);
+        for (topic, topic_dir) in numbered(&log_root()) {
+            for (partition, dir) in numbered(&topic_dir) {
+                if known.contains(&(topic, partition)) || !before_start(&dir) {
+                    continue;
+                }
+                if std::fs::read_to_string(dir.join(OWNER_MARKER)).ok().as_deref() != Some(&me) {
+                    kept += 1;
+                    continue;
+                }
+                log!("kafgres: removing {}, a partition the catalog no longer has", dir.display());
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|e| StoreError::Io(format!("removing {}: {e}", dir.display())))?;
+                removed += 1;
+            }
+            if !known.contains(&(topic, -1)) {
+                let _ = std::fs::remove_dir(&topic_dir);
+            }
+        }
+        if kept > 0 {
+            log!(
+                "kafgres: WARNING: kept {kept} partition directories under {} that this database \
+                 neither lists nor is recorded as having created. Check kafgres.database. If it \
+                 is right, they are left from topics dropped before 0.4.0 or another database's",
+                log_root().display()
+            );
+        }
+        Ok(removed)
+    }
+
+    fn last_batch_epoch(&self, topic: TopicId, partition: i32) -> StoreResult<Option<i32>> {
+        let bases = Self::segment_bases(topic, partition)?;
+        if bases.is_empty() {
+            return Ok(None);
+        }
+        Self::with_slot(topic, partition, |st, _| {
+            for base in bases.iter().rev() {
+                let path = data_path(&segment_path(topic, partition, *base, "log"));
+                let Ok(vfd) = Vfd::open(&path, false) else {
+                    continue;
+                };
+                let data_end = if *base == st.active_base {
+                    st.active_bytes
+                } else {
+                    vfd.size()?
+                };
+                if data_end == 0 {
+                    continue;
+                }
+                let scan_from = |start: u64| -> StoreResult<Option<i32>> {
+                    let mut pos = start;
+                    let mut last_epoch = None;
+                    let mut header = [0u8; records::RECORD_BATCH_OVERHEAD];
+                    while pos + header.len() as u64 <= data_end {
+                        if vfd.read_at(&mut header, pos)? != header.len() {
+                            break;
+                        }
+                        let Some(BatchSpan { total, .. }) = batch_span(&header, pos, data_end) else {
+                            break;
+                        };
+                        let ep = i32::from_be_bytes(
+                            header[records::PARTITION_LEADER_EPOCH_OFFSET
+                                ..records::PARTITION_LEADER_EPOCH_OFFSET + 4]
+                                .try_into()
+                                .expect("4 bytes"),
+                        );
+                        if ep >= 0 {
+                            last_epoch = Some(ep);
+                        }
+                        pos += total;
+                    }
+                    Ok(last_epoch)
+                };
+                // Start from the last .index entry when valid so large active segments only scan
+                // the final index interval instead of from byte 0 under shard + hints locks.
+                let hint_pos = (|| -> Option<u64> {
+                    let idx_path = data_path(&segment_path(topic, partition, *base, "index"));
+                    let index = Vfd::open(&idx_path, false).ok()?;
+                    let size = index.size().ok()?;
+                    let last = (size / INDEX_ENTRY as u64).checked_sub(1)? * INDEX_ENTRY as u64;
+                    let mut entry = [0u8; INDEX_ENTRY];
+                    if index.read_at(&mut entry, last).ok()? != INDEX_ENTRY {
+                        return None;
+                    }
+                    let rel = u32::from_be_bytes(entry[..4].try_into().ok()?) as i64;
+                    let pos = u32::from_be_bytes(entry[4..].try_into().ok()?) as u64;
+                    if pos == 0 || pos + records::RECORD_BATCH_OVERHEAD as u64 > data_end {
+                        return None;
+                    }
+                    let mut header = [0u8; records::RECORD_BATCH_OVERHEAD];
+                    if vfd.read_at(&mut header, pos).ok()? != header.len() {
+                        return None;
+                    }
+                    let span = batch_span(&header, pos, data_end)?;
+                    (span.base == *base + rel).then_some(pos)
+                })();
+                if let Some(pos) = hint_pos {
+                    if let Some(ep) = scan_from(pos)? {
+                        return Ok(Some(ep));
+                    }
+                }
+                if let Some(ep) = scan_from(0)? {
+                    return Ok(Some(ep));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     fn last_stable_offset(&self, topic: TopicId, partition: i32) -> StoreResult<i64> {
         self.last_stable_offset_impl(topic, partition)
     }
@@ -2836,6 +3403,7 @@ impl SegmentStore {
         batch: RawBatch,
         reserve: bool,
     ) -> StoreResult<(i64, i64)> {
+        refuse_another_databases(topic, partition)?;
         let seed = self.leader_epoch(topic, partition)?;
         let (seg_ms, seg_bytes) = roll_bounds_cached(topic);
         Self::with_slot(topic, partition, |st, hints| {
@@ -2902,6 +3470,7 @@ mod tests {
     // with `pg_`, which Postgres reserves: `CREATE EXTENSION kafgres` then fails (42939)
     // and every `#[pg_test]` in the crate fails in the harness.
     use pgrx::prelude::*;
+    use super::{append_index_entry, data_path, log_root, Path, SegmentStore, INDEX_ENTRY};
 
     use crate::storage::RawBatch;
     use kafgres_codec::records::{build_batch, NewRecord};
@@ -2938,7 +3507,7 @@ mod tests {
         store.append(topic, 0, raw(b"before"), None).expect("first append failed");
 
         // Everything this node holds is divergent: the cut is at the partition's first base.
-        store.truncate_to(topic, 0, 0).expect("truncation failed");
+        SegmentStore::truncate_log(topic, 0, 0, false).expect("truncation failed");
 
         let base = store
             .append(topic, 0, raw(b"after"), None)
@@ -2959,6 +3528,52 @@ mod tests {
             slice.next_offset, 1,
             "one record was appended after the cut, so the next offset is 1"
         );
+    }
+
+    /// A drop empties a slot others may have probed past.
+    #[pg_test]
+    fn pg_a_slot_is_found_past_the_hole_a_drop_leaves() {
+        use super::{forget_position, partition_hash, shard_of, SLOTS_PER_SHARD};
+        const TOPIC: u32 = 1_900_000_002;
+        let place = |p: i32| (shard_of(TOPIC, p), partition_hash(TOPIC, p) as usize % SLOTS_PER_SHARD);
+        let (first, second) = (1..2000)
+            .find_map(|b| (0..b).find(|a| place(*a) == place(b)).map(|a| (a, b)))
+            .expect("two partitions probing from one slot");
+        for p in [first, second] {
+            SegmentStore::with_slot(TOPIC, p, |st, _| Ok(st.active_since_ms = 42)).expect("slot");
+        }
+        forget_position(TOPIC, first);
+        let store = crate::storage::open();
+        assert!(store.high_watermark_if_tracked(TOPIC, second).expect("lookup").is_some());
+        let kept = SegmentStore::with_slot(TOPIC, second, |st, _| Ok(st.active_since_ms));
+        forget_position(TOPIC, second);
+        assert_eq!(kept.expect("slot"), 42, "a second slot was recovered for it");
+    }
+
+    /// A leader's late answer must not cut a log this node now owns.
+    #[pg_test]
+    fn pg_a_primary_refuses_a_followers_truncation() {
+        crate::ensure_tables_exist();
+        let topic = crate::meta::create_topic("trunc-promoted", 1, &[])
+            .expect("topic creation failed")
+            .topic_id;
+        let mut store = crate::storage::open();
+        store.append(topic, 0, raw(b"kept"), None).expect("append failed");
+        // Not a fixed number: a rolled-back test frees its topic id but leaves its log.
+        let end = store.high_watermark(topic, 0).expect("log end");
+        assert!(store.truncate_to(topic, 0, 0).is_err());
+        assert_eq!(store.high_watermark(topic, 0).expect("log end"), end);
+    }
+
+    #[pg_test]
+    fn pg_an_index_append_overwrites_a_partial_entry() {
+        let path = data_path(Path::new("partial-entry.index"));
+        std::fs::create_dir_all(log_root()).expect("log root");
+        std::fs::write(&path, [1u8, 1, 1, 1, 1, 1, 1, 1, 9, 9, 9]).expect("seed the index");
+        append_index_entry(&mut None, &path, &[2u8; INDEX_ENTRY], "index");
+        let got = std::fs::read(&path).expect("read back");
+        std::fs::remove_file(&path).expect("clean up");
+        assert_eq!(got, [[1u8; INDEX_ENTRY], [2u8; INDEX_ENTRY]].concat());
     }
 
     /// Only a produce v12+ append at the current epoch may begin a transaction.

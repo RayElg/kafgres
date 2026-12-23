@@ -36,8 +36,9 @@ Before the transaction commits, the partitions it produced to are fsynced, whate
 `kafgres.fsync_before_ack` says, so a commit that survives a power cut keeps its record.
 That costs one fsync per partition per transaction; if it fails, the transaction fails.
 A transaction that produced cannot be prepared (`PREPARE TRANSACTION`), since the fsync
-would not precede its commit. Right after a server start or crash, a call waits up to
-30 seconds for the broker to recover the log and take its new leader epoch, then fails.
+would not precede its commit; on the segment engine neither can one that dropped a topic.
+Right after a server start or crash, a call waits up to 30 seconds for the broker to
+recover the log and take its new leader epoch, then fails.
 
 Mechanically, `kafgres_produce()` appends the payload to the log and writes a commit
 marker row inside the caller's transaction. Visibility to `read_committed` consumers is
@@ -92,19 +93,68 @@ checks, replication), so each needs an explicit `GRANT EXECUTE`. The exceptions 
 `kafgres_follower_lag()`. On an install upgraded from 0.2.0 this takes effect at
 `ALTER EXTENSION kafgres UPDATE`.
 
-`kafgres_add_mapping` runs with the caller's privileges: it reads `kafgres_topics` and the
-source table, and writes `kafgres_cdc_mappings`, so a role needs those grants as well as
-`EXECUTE`. It also creates the CDC slot, which Postgres allows only to a superuser or a role
-with the `REPLICATION` attribute. A role without that still saves its mapping, with a
-warning, and the CDC worker creates the slot (see [CDC mappings](#cdc-mappings)). Use
-`ALTER ROLE ... REPLICATION` for a role that should create it. `kafgres_slot_ready()` and
-`kafgres_cdc_create_slot()` are administrative like the rest.
+`kafgres_add_mapping` validates the expressions with the caller's privileges and records
+the caller as the mapping's owner. The CDC worker renders each mapping (and any snapshot
+of it) under that owner's privileges in a security-restricted context, so revoking
+`SELECT` on a source or enrichment table stops rendering via `on_error`. A mapping writes
+to its topic as its owner: with `kafgres.acls_enabled` on, defining one needs `WRITE` on
+the topic for `User:<role>` at host `localhost`, as `kafgres_produce()` does, and the worker
+checks it again at `localhost` on every render, so revoking it stops the mapping via
+`on_error`. Only a mapping's owner or a
+superuser can redefine, remove or snapshot it. A superuser who redefines another role's
+mapping leaves its owner in place, and the new definition is checked with that owner's
+privileges; to change the owner, `UPDATE` the `owner` column. (Redefining a mapping whose
+owner is unset or dropped makes the superuser its owner.)
+
+The owner needs `SELECT` on the whole source table, or on every one of its columns. With
+column grants, a column added later stops the mapping via `on_error` until it is granted
+too.
+
+An unqualified `source_table` is in `public`, and its case is significant. Unqualified names
+in the expressions resolve through the database's default `search_path`, not one set for the
+role or session that calls `kafgres_add_mapping`, so schema-qualify anything outside it.
+
+Do not grant direct `INSERT`, `UPDATE`, or
+`DELETE` on `kafgres_cdc_mappings`; `kafgres_add_mapping` and `kafgres_remove_mapping`
+manage the table on the caller's behalf.
+
+A mapping made before owners were recorded (an install upgraded from 0.3.x) has no owner.
+It renders nothing, and holds the CDC slot whatever its `on_error`, until a superuser
+assigns the role it should render as. While it holds the slot, the slot's
+`confirmed_flush_lsn` does not advance, so Postgres keeps all WAL from that point and the
+disk fills. No change is lost: once the owner is set, the mapping renders everything
+since. Assign owners as part of the upgrade:
+
+```sql
+SELECT mapping_name FROM kafgres_cdc_mappings WHERE owner IS NULL;
+UPDATE kafgres_cdc_mappings SET owner = 'cdc_admin' WHERE mapping_name = 'orders';
+```
+
+Ownership is stored by role OID (`regrole`), so `ALTER ROLE ... RENAME` keeps the mapping
+working (with `kafgres.acls_enabled` on, also update `kafgres_acls`, which matches by role
+name). Dropping the owner role leaves the mapping with a nonexistent owner, so rendering stops
+via `on_error` (dead-lettering to `kafgres_cdc_errors` under `'skip'` so the slot keeps
+advancing, or holding the slot under `'stall'`) until a superuser reassigns `owner` with
+`UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '<name>';` or removes
+the mapping.
+
+Until then only a superuser can redefine, remove or snapshot it. Creating the CDC
+slot still requires a superuser or a role with the `REPLICATION` attribute. A role without
+that still saves its mapping, with a warning, and the CDC worker creates the slot (see
+[CDC mappings](#cdc-mappings)). Use `ALTER ROLE ... REPLICATION` for a role that should
+create it. `kafgres_slot_ready()` and `kafgres_cdc_create_slot()` are administrative like
+the rest.
+
+Each function is granted on its own: a role that may add mappings cannot remove or
+snapshot them without these too.
 
 ```sql
 GRANT EXECUTE ON FUNCTION kafgres_add_mapping(text, text, text, text, text, text) TO cdc_admin;
+GRANT EXECUTE ON FUNCTION kafgres_remove_mapping(text) TO cdc_admin;
+GRANT EXECUTE ON FUNCTION kafgres_snapshot_mapping(text) TO cdc_admin;
+SELECT kafgres_add_acl('User:cdc_admin', 'WRITE', 'TOPIC', 'orders');   -- with kafgres.acls_enabled on
 GRANT SELECT ON kafgres_topics TO cdc_admin;
-GRANT SELECT, INSERT, UPDATE ON kafgres_cdc_mappings TO cdc_admin;
-GRANT SELECT ON public.orders TO cdc_admin;   -- each source table it maps
+GRANT SELECT ON public.orders TO cdc_admin;   -- each source table it maps (and any enrichment tables)
 ALTER ROLE cdc_admin REPLICATION;   -- optional: lets kafgres_add_mapping create the slot itself
 ```
 
@@ -281,6 +331,8 @@ slot replays are rendered by the new definition rather than skipped.
 Per mapping, `on_error` decides what happens when rendering fails:
 
 - `'skip'` (default) writes the change to `kafgres_cdc_errors` and continues.
+  Changes captured before their table was renamed or dropped still render;
+  a dropped table's grants are gone with it, so a revoke just before the drop no longer applies.
 - `'stall'` holds the slot just before the failed change's transaction, so nothing is
   lost and the changes replay once the mapping is fixed. Stalling pins WAL, and pinned
   WAL fills the disk, so it is the choice for pipelines where every event matters, not
@@ -289,6 +341,12 @@ Per mapping, `on_error` decides what happens when rendering fails:
 `on_error` governs permanent failures, such as a bad expression or a missing topic.
 Transient errors (deadlock, lock timeout) stop that mapping for the drain and replay
 whatever `on_error` says.
+
+A snapshot that cannot be read (the owner lost `SELECT`, or the table or its primary key is
+gone) follows `on_error` too. Under `'skip'` it is abandoned: `kafgres_cdc_snapshots()` shows
+it as `failed`, `kafgres_cdc_errors` says why, and `kafgres_snapshot_mapping` starts it again
+from the first row. Under `'stall'`, and after any other snapshot failure, it is retried, and
+until it proceeds its mapping is stopped as below.
 
 A stopped mapping holds the slot only for itself. Each mapping records the last change it
 delivered, the other mappings carry on through the batch, and when the stopped one

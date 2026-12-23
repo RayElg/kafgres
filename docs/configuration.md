@@ -14,7 +14,7 @@ restart does.
 
 | Setting | Reload | Default | Description |
 |---|---|---|---|
-| `kafgres.database` | reload | `postgres` | Database the kafgres background workers (broker, CDC, archiver, follower) connect to. Changing it requires an instance restart. |
+| `kafgres.database` | reload | `postgres` | Database the kafgres background workers (broker, CDC, archiver, follower) connect to. Changing it requires an instance restart. Topics live in one database: started against another, the broker serves none of them, keeps their files and logs a warning. One log directory serves one database: creating a topic whose directory already exists and is not recorded as that database's fails, and a database never writes or deletes files recorded as another's. The broker records its topics' files when it starts, so start it against the original once before copying a database that came from an earlier version or through pg_upgrade. After dropping the original of a copy, restart to let the copy take its files over; do that only if the original served nothing after the copy was made, since the copy's catalog knows nothing of what it wrote later. |
 | `kafgres.port` | reload | `9092` | TCP port the Kafka listener binds. Changing it requires a broker worker restart. |
 | `kafgres.bind_host` | reload | `0.0.0.0` | Address the Kafka listener binds. Changing it requires a broker worker restart. |
 | `kafgres.advertised_host` | reload | `localhost` | Host clients are told to connect to, the `advertised.listeners` equivalent. |
@@ -52,7 +52,7 @@ covers.
 
 | Setting | Reload | Default | Description |
 |---|---|---|---|
-| `kafgres.retention_check_interval_ms` | reload | `60000` | How often the broker applies retention and compaction, as Kafka's `log.retention.check.interval.ms`. |
+| `kafgres.retention_check_interval_ms` | reload | `60000` | How often the broker applies retention and compaction, as Kafka's `log.retention.check.interval.ms`. (Stale transaction expiry runs on its own ~10 s timer.) |
 | `kafgres.compaction_pass_bytes` | reload | `32 MiB` | Bytes compaction reads in the broker per retention check, across all partitions; a larger plan resumes at the next check. With the defaults the broker cleans up to about 0.5 MiB/s in total. Raising it lengthens the pause each check takes from serving clients. |
 
 ## CDC
@@ -73,7 +73,7 @@ covers.
 | `kafgres.tls_ca_file` | reload | empty | PEM CA bundle that client certificates are verified against; enables mTLS. |
 | `kafgres.tls_client_cert_required` | reload | off | Refuse the TLS handshake unless the client presents a certificate valid against `kafgres.tls_ca_file`. |
 | `kafgres.sasl_required` | reload | off | Require SASL/SCRAM-SHA-256 authentication against `pg_authid` roles. |
-| `kafgres.acls_enabled` | reload | off | Enforce the `kafgres_acls` table, for Kafka clients and for `kafgres_produce()` callers (as `User:<role>`). Off by default: with it on and no matching rule, the answer is refusal. |
+| `kafgres.acls_enabled` | reload | off | Enforce the `kafgres_acls` table, for Kafka clients and for `kafgres_produce()` / `kafgres_read()` callers (as `User:<role>`). Off by default: with it on and no matching rule, the answer is refusal. ACL changes take up to ~1 s to apply due to the in-process ACL cache. |
 | `kafgres.superusers` | reload | empty | Semicolon-separated principals that bypass every ACL check, for example `User:admin`. |
 
 ## Producers and limits
