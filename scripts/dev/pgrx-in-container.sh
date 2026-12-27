@@ -12,6 +12,9 @@ BASE="-Clink-arg=-Wl,--unresolved-symbols=ignore-all"
 
 rm -rf "$STUB"
 mkdir -p "$STUB" "$CARGO_TARGET_DIR/test-pgdata"
+# The data directory outlives a run but its database does not, and the next one is refused
+# the log files marked as the last one's.
+rm -rf "$CARGO_TARGET_DIR"/test-pgdata/*/kafgres
 
 # --quiet keeps the normal build noise down but a failure still prints, and without
 # `|| true` a failed build aborts here instead of leaving `ls -t` to pick a stale binary
