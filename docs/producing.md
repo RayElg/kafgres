@@ -96,7 +96,8 @@ checks, replication), so each needs an explicit `GRANT EXECUTE`. The exceptions 
 `kafgres_add_mapping` validates the expressions with the caller's privileges and records
 the caller as the mapping's owner. The CDC worker renders each mapping (and any snapshot
 of it) under that owner's privileges in a security-restricted context, so revoking
-`SELECT` on a source or enrichment table stops rendering via `on_error`. A mapping writes
+`SELECT` on a source or enrichment table, or `USAGE` on the source's schema, stops
+rendering via `on_error`. A mapping writes
 to its topic as its owner: with `kafgres.acls_enabled` on, defining one needs `WRITE` on
 the topic for `User:<role>` at host `localhost`, as `kafgres_produce()` does, and the worker
 checks it again at `localhost` on every render, so revoking it stops the mapping via
@@ -109,6 +110,11 @@ owner is unset or dropped makes the superuser its owner.)
 The owner needs `SELECT` on the whole source table, or on every one of its columns. With
 column grants, a column added later stops the mapping via `on_error` until it is granted
 too.
+
+A mapping is refused, and an existing one stops via `on_error`, when row-level security on
+the source table applies to its owner: changes are read from the WAL, which carries every
+row whatever the policies say. The owner must be exempt from the policies: the table's owner
+(unless the table has `FORCE ROW LEVEL SECURITY`), a role with `BYPASSRLS`, or a superuser.
 
 An unqualified `source_table` is in `public`, and its case is significant. Unqualified names
 in the expressions resolve through the database's default `search_path`, not one set for the
@@ -230,7 +236,9 @@ current rows before you enable it. The second argument is a SQL predicate splice
 the mapping's `WHERE` clause to select the rows to render, e.g.
 `kafgres_preview_mapping('orders-cdc', 'new.id = 10')`, not a key or an op. Columns must be
 qualified (`new.id`, not `id`), because `old` is in scope too. `op` binds as `I`,
-matching what the drain emits. `kafgres_cdc_status()` reports the slot's position and
+matching what the drain emits. Only the mapping's owner or a superuser can preview it, and
+the query, predicate included, runs with the owner's privileges and the `search_path`
+described above, as the worker's does. `kafgres_cdc_status()` reports the slot's position and
 the WAL it is retaining.
 
 ### The mapping is a SQL expression

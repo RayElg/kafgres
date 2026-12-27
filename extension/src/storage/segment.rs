@@ -3317,8 +3317,11 @@ impl LogStore for SegmentStore {
         Self::with_slot(topic, partition, |st, _| {
             for base in bases.iter().rev() {
                 let path = data_path(&segment_path(topic, partition, *base, "log"));
-                let Ok(vfd) = Vfd::open(&path, false) else {
-                    continue;
+                let vfd = match Vfd::open(&path, false) {
+                    Ok(vfd) => vfd,
+                    // Reclaimed since the listing.
+                    Err(_) if !path.exists() => continue,
+                    Err(e) => return Err(e),
                 };
                 let data_end = if *base == st.active_base {
                     st.active_bytes

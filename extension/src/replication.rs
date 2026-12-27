@@ -84,6 +84,8 @@ pub struct Follower {
     /// a partition that appears mid-connection, replayed from the WAL, is reconciled
     /// before its first fetch like any other.
     reconciled: std::collections::HashSet<(crate::storage::TopicId, i32)>,
+    /// Partitions left out because their local tail cannot be read, so each is logged once.
+    unreadable: std::collections::HashSet<(crate::storage::TopicId, i32)>,
 }
 
 impl Follower {
@@ -94,6 +96,7 @@ impl Follower {
             sock: None,
             correlation: 0,
             reconciled: std::collections::HashSet::new(),
+            unreadable: std::collections::HashSet::new(),
         }
     }
 
@@ -312,9 +315,9 @@ pub fn fetch_from(
     // Against the last stable offset, not the high watermark: the follower copies only what
     // has committed, so an open transaction is not lag. A partition the leader did not
     // answer, answered with an error, or left without offsets once its response budget ran
-    // out, leaves the reading incomplete.
+    // out, leaves the reading incomplete, as does one left out of `want` as unreadable.
     let mut lag = 0i64;
-    let mut complete = true;
+    let mut complete = self.unreadable.is_empty();
     for (_, name, partition, from, _) in want {
         let part = response
             .responses
@@ -498,14 +501,36 @@ impl Follower {
 
         // Reconciled with the epoch of the local tail, not the leader_epoch the WAL replicated:
         // a rejoined old primary's tail was written under its own epoch.
-        let unreconciled: Want = want
-            .iter()
-            .filter(|(id, _, part, _, _)| !self.reconciled.contains(&(*id, *part)))
-            .map(|(id, name, part, end, epoch)| {
-                let local = store.last_batch_epoch(*id, *part).ok().flatten().unwrap_or(*epoch);
-                (*id, name.clone(), *part, *end, local)
-            })
-            .collect();
+        let mut unreconciled: Want = Vec::new();
+        let mut unreadable: Vec<(crate::storage::TopicId, i32)> = Vec::new();
+        for (id, name, part, end, epoch) in &want {
+            if self.reconciled.contains(&(*id, *part)) {
+                continue;
+            }
+            match store.last_batch_epoch(*id, *part) {
+                Ok(local) => {
+                    unreconciled.push((*id, name.clone(), *part, *end, local.unwrap_or(*epoch)))
+                }
+                // Not the replicated epoch instead: the leader would answer for its own tail,
+                // and records it never had would be kept and fetched past (I5). Not followed
+                // until it can be read; the other partitions are.
+                Err(e) => {
+                    if self.unreadable.insert((*id, *part)) {
+                        log!(
+                            "kafgres: WARNING: follower cannot read the end of topic {name:?} \
+                             partition {part}, so it is not followed until it can: {e}"
+                        );
+                    }
+                    unreadable.push((*id, *part));
+                }
+            }
+        }
+        want.retain(|(id, _, part, _, _)| !unreadable.contains(&(*id, *part)));
+        self.unreadable.retain(|k| unreadable.contains(k));
+        if want.is_empty() {
+            clear_lag();
+            return Ok(0);
+        }
         if !unreconciled.is_empty() {
             self.socket()?;
             let cut = self.reconcile_epoch(&mut *store, &unreconciled, &still_following)?;

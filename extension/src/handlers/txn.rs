@@ -1162,7 +1162,10 @@ pub fn expire_stale_transactions() -> Result<usize, HandlerError> {
         stale.sort_unstable_by_key(|&(producer_id, _)| producer_id);
         let mut batch_done = 0usize;
         for (producer_id, _) in stale {
-            let res: Result<bool, HandlerError> = crate::dbtx::atomically(
+            // The outcome is settled in a subtransaction of its own, before any marker: if a
+            // later partition's marker fails, the ones already in segment files cannot be
+            // withdrawn, and a commit accepted afterwards would contradict them.
+            let settled: Result<Option<i16>, HandlerError> = crate::dbtx::atomically(
                 || {
                     let locked: Option<i32> = Spi::get_one_with_args(
                         "SELECT (SELECT producer_epoch FROM kafgres_txns
@@ -1172,9 +1175,28 @@ pub fn expire_stale_transactions() -> Result<usize, HandlerError> {
                         &[producer_id.into(), now.into()],
                     )
                     .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                    let Some(epoch) = locked.map(|e| e as i16) else {
-                        return Ok(false);
-                    };
+                    if locked.is_some() {
+                        Spi::run_with_args(
+                            "UPDATE kafgres_txns SET forced_result = COALESCE(forced_result, false)
+                              WHERE producer_id = $1",
+                            &[producer_id.into()],
+                        )
+                        .map_err(|e| HandlerError::Internal(e.to_string()))?;
+                    }
+                    Ok(locked.map(|e| e as i16))
+                },
+                |msg| HandlerError::Internal(msg.to_string()),
+            );
+            let epoch = match settled {
+                Ok(Some(epoch)) => epoch,
+                Ok(None) => continue,
+                Err(e) => {
+                    log!("kafgres: failed to expire stale transaction for producer {producer_id}: {e}");
+                    continue;
+                }
+            };
+            let res: Result<bool, HandlerError> = crate::dbtx::atomically(
+                || {
                     match finish_transaction(producer_id, epoch, false)? {
                         Finish::NotOurs | Finish::NotOpen { .. } | Finish::Pending => {
                             return Ok(false)
@@ -1393,6 +1415,9 @@ fn rebuild_abort_index_from_tail(
         .min(end);
     let mut at = scan_from;
     let mut first_seen: HashMap<i64, i64> = HashMap::new();
+    // ABORT markers with data before them, by producer: (first offset, marker offset, epoch),
+    // held until what follows shows whether the abort stood.
+    let mut aborts: HashMap<i64, (i64, i64, i16)> = HashMap::new();
     while at < end {
         let slice = store
             .read(
@@ -1432,12 +1457,25 @@ fn rebuild_abort_index_from_tail(
                 continue;
             }
             if !batch.is_control() {
+                if let Some(abort) = aborts.remove(&pid) {
+                    index_abort(topic_id, partition, pid, abort)?;
+                }
                 first_seen.entry(pid).or_insert(batch_base);
                 continue;
             }
             match batch.control_type() {
                 Some(ControlBatchType::Commit) => {
                     first_seen.remove(&pid);
+                    // An ABORT whose own Postgres transaction rolled back stays in the file, and
+                    // a COMMIT may then end the same transaction. Or the COMMIT is of a later one
+                    // that wrote nothing here: only the catalog tells them apart.
+                    if let Some(abort) = aborts.remove(&pid) {
+                        if abort.2 != batch.producer_epoch()
+                            || !abort_was_rolled_back(topic_id, partition, pid, abort)?
+                        {
+                            index_abort(topic_id, partition, pid, abort)?;
+                        }
+                    }
                 }
                 Some(ControlBatchType::Abort) => {
                     // No data batch from this producer appeared in [scan_from, batch_base): either
@@ -1447,27 +1485,7 @@ fn rebuild_abort_index_from_tail(
                     let Some(first) = first_seen.remove(&pid) else {
                         continue;
                     };
-                    let already = crate::storage::pmeta::aborted_at(
-                        topic_id,
-                        partition,
-                        pid,
-                        batch_base,
-                    )
-                    .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                    if !already {
-                        crate::storage::pmeta::record_aborted_txn(
-                            topic_id,
-                            partition,
-                            pid,
-                            first,
-                            batch_base,
-                        )
-                        .map_err(|e| HandlerError::Internal(e.to_string()))?;
-                        log!(
-                            "kafgres: reconstructed missing abort-index row for producer {pid} \
-                             on topic {topic_id} partition {partition} [{first}, {batch_base}]"
-                        );
-                    }
+                    aborts.insert(pid, (first, batch_base, batch.producer_epoch()));
                 }
                 _ => {}
             }
@@ -1477,6 +1495,64 @@ fn rebuild_abort_index_from_tail(
         }
         at = advanced_to;
     }
+    for (pid, abort) in aborts {
+        index_abort(topic_id, partition, pid, abort)?;
+    }
+    Ok(())
+}
+
+/// Whether the catalog shows that the transaction an ABORT marker names did not end by it: it
+/// has recorded that transaction's data and no longer has it open here, so it has recorded its
+/// end too, and an abort would have left an index row (which `index_abort` looks for). A
+/// catalog behind the log, as after a failover, fails the test, and the abort stands.
+fn abort_was_rolled_back(
+    topic_id: u32,
+    partition: i32,
+    pid: i64,
+    (first, marker, _): (i64, i64, i16),
+) -> Result<bool, HandlerError> {
+    Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM kafgres_producer_batches
+                         WHERE producer_id = $1 AND topic_id = $2::oid AND partition = $3
+                           AND base_offset >= $4)
+            AND NOT EXISTS (SELECT 1 FROM kafgres_txn_partitions
+                             WHERE producer_id = $1 AND topic_id = $2::oid AND partition = $3
+                               AND first_offset BETWEEN 0 AND $5)",
+        &[pid.into(), (topic_id as i32).into(), partition.into(), first.into(), marker.into()],
+    )
+    .map(|v| v.unwrap_or(false))
+    .map_err(|e| HandlerError::Internal(e.to_string()))
+}
+
+/// Index an abort found in the log, `(first offset, marker offset, epoch)`, if it is missing.
+/// If the catalog has that transaction still open, its outcome is settled as the marker says:
+/// a commit accepted later would be hidden by this very row.
+fn index_abort(
+    topic_id: u32,
+    partition: i32,
+    pid: i64,
+    (first, marker, _): (i64, i64, i16),
+) -> Result<(), HandlerError> {
+    if crate::storage::pmeta::aborted_at(topic_id, partition, pid, marker)
+        .map_err(|e| HandlerError::Internal(e.to_string()))?
+    {
+        return Ok(());
+    }
+    crate::storage::pmeta::record_aborted_txn(topic_id, partition, pid, first, marker)
+        .map_err(|e| HandlerError::Internal(e.to_string()))?;
+    Spi::run_with_args(
+        "UPDATE kafgres_txns t SET forced_result = COALESCE(t.forced_result, false)
+          WHERE t.producer_id = $1 AND t.state = 'ongoing'
+            AND EXISTS (SELECT 1 FROM kafgres_txn_partitions tp
+                         WHERE tp.producer_id = t.producer_id AND tp.topic_id = $2::oid
+                           AND tp.partition = $3 AND tp.first_offset BETWEEN 0 AND $4)",
+        &[pid.into(), (topic_id as i32).into(), partition.into(), marker.into()],
+    )
+    .map_err(|e| HandlerError::Internal(e.to_string()))?;
+    log!(
+        "kafgres: reconstructed missing abort-index row for producer {pid} \
+         on topic {topic_id} partition {partition} [{first}, {marker}]"
+    );
     Ok(())
 }
 

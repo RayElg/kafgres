@@ -36,7 +36,7 @@ pub fn init_220() {
     );
     // Only new rows: SET DEFAULT does not touch existing ones.
     run_ddl(
-        "ALTER TABLE kafgres_cdc_mappings ALTER COLUMN owner SET DEFAULT current_user::regrole",
+        "ALTER TABLE kafgres_cdc_mappings ALTER COLUMN owner SET DEFAULT pg_catalog.quote_ident(current_user)::regrole",
         "default new cdc mappings to their creator",
     );
 
@@ -60,24 +60,25 @@ pub fn init_220() {
 
     // Defence in depth: even if an operator grants direct DML on kafgres_cdc_mappings, a
     // non-superuser cannot claim another role's ownership, nor change or delete another
-    // role's mapping or one with no owner.
+    // role's mapping or one with no owner. `quote_ident`, since the cast to regrole reads its
+    // text as an identifier and folds an unquoted "Foo" to another role, foo.
     run_ddl(
         "CREATE OR REPLACE FUNCTION kafgres_cdc_mappings_enforce_owner()
          RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
          BEGIN
              IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
                  IF TG_OP = 'INSERT' THEN
-                     IF NEW.owner IS DISTINCT FROM current_user::regrole THEN
+                     IF NEW.owner IS DISTINCT FROM quote_ident(current_user)::regrole THEN
                          RAISE EXCEPTION 'permission denied: cannot create CDC mapping owned by %', NEW.owner
                              USING ERRCODE = 'insufficient_privilege';
                      END IF;
                  ELSIF TG_OP = 'UPDATE' THEN
-                     IF OLD.owner IS DISTINCT FROM current_user::regrole OR NEW.owner IS DISTINCT FROM current_user::regrole THEN
+                     IF OLD.owner IS DISTINCT FROM quote_ident(current_user)::regrole OR NEW.owner IS DISTINCT FROM quote_ident(current_user)::regrole THEN
                          RAISE EXCEPTION 'permission denied: cannot modify CDC mapping owned by %', OLD.owner
                              USING ERRCODE = 'insufficient_privilege';
                      END IF;
                  ELSIF TG_OP = 'DELETE' THEN
-                     IF OLD.owner IS DISTINCT FROM current_user::regrole THEN
+                     IF OLD.owner IS DISTINCT FROM quote_ident(current_user)::regrole THEN
                          RAISE EXCEPTION 'permission denied: cannot delete CDC mapping owned by %', OLD.owner
                              USING ERRCODE = 'insufficient_privilege';
                      END IF;
@@ -118,6 +119,7 @@ pub fn init_220() {
                  EXECUTE format('ALTER FUNCTION %I.kafgres_add_mapping(text, text, text, text, text, text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
                  EXECUTE format('ALTER FUNCTION %I.kafgres_remove_mapping(text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
                  EXECUTE format('ALTER FUNCTION %I.kafgres_snapshot_mapping(text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
+                 EXECUTE format('ALTER FUNCTION %I.kafgres_preview_mapping(text, text) SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
                  EXECUTE format('ALTER FUNCTION %I.kafgres_cdc_create_slot() SET search_path = pg_catalog, %I, pg_temp', ext_schema, ext_schema);
              END IF;
          END $$",

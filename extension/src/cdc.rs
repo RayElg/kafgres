@@ -70,6 +70,9 @@ fn kafgres_add_mapping(
 
     // Checked as the role it will render as.
     {
+        if let Err(e) = refuse_row_security(owner, source_table) {
+            error!("kafgres: {e}");
+        }
         let _as_owner = (owner != caller_oid).then(|| AsRole::enter(owner));
         render_check(source_table, value_expr, key_expr, filter_expr);
         // The CDC worker renders on the server and checks "localhost" in `render_phase`, so
@@ -295,61 +298,72 @@ fn worker_search_path() -> Result<String, String> {
 /// one, so unqualified names in a mapping resolve as they will there. Only for SQL that runs
 /// as the role that wrote it.
 fn with_worker_search_path<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let pinned = read_one::<String>("SELECT pg_catalog.current_setting('search_path')", &[])?
-        .unwrap_or_default();
     let worker = worker_search_path()?;
-    let set = |path: &str| {
-        read_one::<String>("SELECT pg_catalog.set_config('search_path', $1, true)", &[path.into()])
-    };
-    set(&worker)?;
+    settings_contained(|| {
+        read_one::<String>(
+            "SELECT pg_catalog.set_config('search_path', $1, true)",
+            &[worker.as_str().into()],
+        )?;
+        f()
+    })
+}
+
+/// Runs `f`, then undoes every setting changed in it. For SQL a mapping's owner wrote: its
+/// `set_config('search_path', ..., false)` would otherwise stay for the superuser statements
+/// that follow in this session, and resolve their names to the owner's objects.
+fn settings_contained<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    // SAFETY: in a transaction. An ERROR in `f` skips the second call, and the abort of the
+    // enclosing (sub)transaction then undoes the nested level with its own.
+    let level = unsafe { pg_sys::NewGUCNestLevel() };
     let out = f();
-    set(&pinned)?;
+    unsafe { pg_sys::AtEOXact_GUC(false, level) };
     out
 }
 
+/// Renders as the mapping's owner, as the worker does: the expressions are the owner's code, and
+/// run as the caller they would have a superuser's rights. The predicate is the caller's code,
+/// so only the owner or a superuser may supply one.
 #[pg_extern]
+#[search_path(pg_catalog, @extschema@, pg_temp)]
 fn kafgres_preview_mapping(
     mapping_name: &str,
     predicate: &str,
 ) -> TableIterator<'static, (name!(key, Option<Utf8Text>), name!(value, Option<Utf8Text>))> {
-    let row: Option<(String, String, Option<String>, Option<String>)> = Spi::connect(|client| {
-        let rows = client.select(
-            "SELECT source_table, value_expr, key_expr, filter_expr
-               FROM kafgres_cdc_mappings WHERE mapping_name = $1",
-            Some(1),
-            &[mapping_name.into()],
-        )?;
-        for r in rows {
-            return Ok::<_, pgrx::spi::Error>(Some((
-                utf8(r.get::<Utf8Text>(1)?).unwrap_or_default(),
-                utf8(r.get::<Utf8Text>(2)?).unwrap_or_default(),
-                utf8(r.get::<Utf8Text>(3)?),
-                utf8(r.get::<Utf8Text>(4)?),
-            )));
+    let caller_oid = unsafe { pg_sys::GetUserId() };
+    let caller_is_super = unsafe { pg_sys::superuser() };
+    let m = {
+        let _ctx = crate::acl::AsBootstrapSuperuser::enter();
+        if !caller_is_super {
+            refuse_unless_owner(mapping_name, caller_oid);
         }
-        Ok(None)
-    })
-    .unwrap_or_else(|e| error!("kafgres: {e}"));
-
-    let Some((source, value_expr, key_expr, filter_expr)) = row else {
-        error!("kafgres: no mapping named {mapping_name:?}");
+        load_mapping(mapping_name)
+            .unwrap_or_else(|e| error!("kafgres: {e}"))
+            .unwrap_or_else(|| error!("kafgres: no mapping named {mapping_name:?}"))
     };
+    let (owner_oid, _, _) = owner_role(&m).unwrap_or_else(|e| error!("kafgres: {e}"));
+    if let Err(e) = refuse_row_security(owner_oid, &m.source) {
+        error!("kafgres: {e}");
+    }
 
     let sql = mapping_query(
-        &source,
-        &value_expr,
-        key_expr.as_deref(),
-        filter_expr.as_deref(),
+        &m.source,
+        &m.value_expr,
+        m.key_expr.as_deref(),
+        m.filter_expr.as_deref(),
         "I",
         predicate,
     );
-    let out: Vec<(Option<Utf8Text>, Option<Utf8Text>)> = Spi::connect(|client| {
-        let rows = client.select(&sql, None, &[])?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push((r.get::<Utf8Text>(1)?, r.get::<Utf8Text>(2)?));
-        }
-        Ok::<_, pgrx::spi::Error>(out)
+    let out: Vec<(Option<Utf8Text>, Option<Utf8Text>)> = with_worker_search_path(|| {
+        let _as_owner = AsRole::enter(owner_oid);
+        Spi::connect(|client| {
+            let rows = client.select(&sql, None, &[])?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push((r.get::<Utf8Text>(1)?, r.get::<Utf8Text>(2)?));
+            }
+            Ok::<_, pgrx::spi::Error>(out)
+        })
+        .map_err(|e| e.to_string())
     })
     .unwrap_or_else(|e| error!("kafgres: rendering {mapping_name:?}: {e}"));
 
@@ -1588,20 +1602,70 @@ fn qualified(source: &str) -> String {
     format!("{}.{}", quote_ident(&schema), quote_ident(&table))
 }
 
-/// Whether `role` may read every column of a table, by a grant on it or on each column;
-/// `None` when the table no longer exists.
+/// Whether `role` may read every column of a table, by a grant on it or on each column, and
+/// use its schema; `None` when the table no longer exists.
 fn may_select(role: pg_sys::Oid, relid: pg_sys::Oid) -> Result<Option<bool>, String> {
     read_one::<bool>(
-        "SELECT pg_catalog.has_table_privilege($1::oid, $2::oid, 'SELECT')
-             OR (pg_catalog.has_any_column_privilege($1::oid, $2::oid, 'SELECT')
-                 AND NOT EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_attribute a
-                      WHERE a.attrelid = $2::oid AND a.attnum > 0
-                        AND NOT a.attisdropped
-                        AND NOT pg_catalog.has_column_privilege(
-                                $1::oid, $2::oid, a.attnum, 'SELECT')))",
+        "SELECT (SELECT pg_catalog.has_schema_privilege($1::oid, c.relnamespace, 'USAGE')
+                    AND (pg_catalog.has_table_privilege($1::oid, c.oid, 'SELECT')
+                     OR (pg_catalog.has_any_column_privilege($1::oid, c.oid, 'SELECT')
+                         AND NOT EXISTS (
+                             SELECT 1 FROM pg_catalog.pg_attribute a
+                              WHERE a.attrelid = c.oid AND a.attnum > 0
+                                AND NOT a.attisdropped
+                                AND NOT pg_catalog.has_column_privilege(
+                                        $1::oid, c.oid, a.attnum, 'SELECT'))))
+                   FROM pg_catalog.pg_class c WHERE c.oid = $2::oid)",
         &[role.into(), relid.into()],
     )
+}
+
+/// Why changes to a table may not be rendered for `role`, if they may not. A dropped table is
+/// not refused: it has no grants left to check, and holding back its last changes loses them.
+fn source_refused(
+    role: pg_sys::Oid,
+    relid: pg_sys::Oid,
+    source: &str,
+) -> Result<Option<String>, String> {
+    if may_select(role, relid)? == Some(false) {
+        return Ok(Some(format!("permission denied for table {source}")));
+    }
+    // The function answers for the current user only.
+    let _as_role = AsRole::enter(role);
+    let filtered =
+        read_one::<bool>("SELECT pg_catalog.row_security_active($1::oid)", &[relid.into()])?;
+    Ok((filtered == Some(true)).then(|| {
+        format!(
+            "row-level security on table {source} applies to the mapping's owner, and changes \
+             are read from the WAL, where its policies cannot filter them; the owner must be \
+             the table's owner or have BYPASSRLS"
+        )
+    }))
+}
+
+/// The row-level security half of [`source_refused`] by name, for a mapping being defined or
+/// previewed: the query run next checks the grants itself. `Err` is the refusal.
+fn refuse_row_security(role: pg_sys::Oid, source: &str) -> Result<(), String> {
+    if source == TRANSACTION_SOURCE {
+        return Ok(());
+    }
+    let _as_role = AsRole::enter(role);
+    // Not `to_regclass`, which raises when the role may not use the schema.
+    let (schema, table) = split_source(source);
+    let relid = read_one::<pg_sys::Oid>(
+        "SELECT (SELECT c.oid FROM pg_catalog.pg_class c
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                  WHERE n.nspname = $1 AND c.relname = $2)",
+        &[ServerText(&schema).into(), ServerText(&table).into()],
+    )?;
+    let Some(relid) = relid else { return Ok(()) };
+    if may_select(role, relid)? == Some(false) {
+        return Ok(());
+    }
+    match source_refused(role, relid, source)? {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
 }
 
 /// `relid` is the changes' table. `None` for a snapshot page, which was read as the owner,
@@ -1641,25 +1705,26 @@ fn render(
     let rendered = crate::dbtx::atomically(
         || {
             Spi::run("SET LOCAL statement_timeout = '30s'").map_err(|e| e.to_string())?;
-            let _as_owner = AsRole::enter(owner_oid);
             // The query reads the change, not the table, so Postgres checks nothing. All
             // columns, as `render_check` needs: the change carries every one of them. By OID,
-            // since a change outlives its table's name; a dropped table has no grants left to
-            // check, and holding back its last changes would lose them.
+            // since a change outlives its table's name.
             if let Some(relid) = relid {
-                if may_select(owner_oid, relid.into())? == Some(false) {
-                    return Err(format!("permission denied for table {}", m.source));
+                if let Some(why) = source_refused(owner_oid, relid.into(), &m.source)? {
+                    return Err(why);
                 }
             }
-            Spi::connect(|client| {
-                let rows = client.select(&sql, None, &[ServerText(changes).into()])?;
-                let mut out = Vec::new();
-                for r in rows {
-                    out.push((utf8(r.get::<Utf8Text>(1)?), utf8(r.get::<Utf8Text>(2)?)));
-                }
-                Ok::<_, pgrx::spi::Error>(out)
+            settings_contained(|| {
+                let _as_owner = AsRole::enter(owner_oid);
+                Spi::connect(|client| {
+                    let rows = client.select(&sql, None, &[ServerText(changes).into()])?;
+                    let mut out = Vec::new();
+                    for r in rows {
+                        out.push((utf8(r.get::<Utf8Text>(1)?), utf8(r.get::<Utf8Text>(2)?)));
+                    }
+                    Ok::<_, pgrx::spi::Error>(out)
+                })
+                .map_err(|e| e.to_string())
             })
-            .map_err(|e| e.to_string())
         },
         |caught| caught.to_string(),
     );
@@ -2204,13 +2269,8 @@ fn snapshot_refused(m: &Mapping) -> Result<Option<String>, String> {
     else {
         return Ok(Some(format!("table {} does not exist", m.source)));
     };
-    let schema_usable = read_one::<bool>(
-        "SELECT pg_catalog.has_schema_privilege($1::oid, relnamespace, 'USAGE')
-           FROM pg_catalog.pg_class WHERE oid = $2::oid",
-        &[owner.into(), relid.into()],
-    )?;
-    if schema_usable == Some(false) || may_select(owner, relid)? == Some(false) {
-        return Ok(Some(format!("permission denied for table {}", m.source)));
+    if let Some(why) = source_refused(owner, relid, &m.source)? {
+        return Ok(Some(why));
     }
     Ok(primary_key_of(&m.source).err())
 }
@@ -2243,8 +2303,10 @@ fn snapshot_step(st: &SnapshotState, limit: i32) -> Result<Step, String> {
     unsafe { pg_sys::GetUserIdAndSecContext(&mut saved_user, &mut saved_ctx) };
     let page = crate::dbtx::atomically(
         || {
-            let _as_owner = AsRole::enter(owner_oid);
-            snapshot_page(&st.source, &pk, &shape, st.cursor.as_deref(), limit)
+            settings_contained(|| {
+                let _as_owner = AsRole::enter(owner_oid);
+                snapshot_page(&st.source, &pk, &shape, st.cursor.as_deref(), limit)
+            })
         },
         |caught| caught.to_string(),
     );

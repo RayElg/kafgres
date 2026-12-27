@@ -191,3 +191,108 @@ def test_column_grants_render_until_any_column_is_revoked():
     must("SELECT kafgres_cdc_drain()")
     assert records() == 1, "a revoked column was rendered"
     assert "permission denied" in must("SELECT error FROM kafgres_cdc_errors LIMIT 1")
+
+
+def errors():
+    return must("SELECT coalesce(string_agg(error, '; '), '') FROM kafgres_cdc_errors")
+
+
+SET_PATH = "set_config('search_path', 'own_s, public', false)"
+
+
+def test_a_mapping_cannot_change_the_settings_of_the_session_that_renders_it():
+    """What follows a render runs as a superuser, and would find the owner's tables first."""
+    must("CREATE SCHEMA own_s AUTHORIZATION cdc_alice")
+    out = as_role("cdc_alice", add("m", SET_PATH))
+    assert out.returncode == 0, out.stderr
+    must("INSERT INTO public.own_src VALUES (1, 'x')")
+    before = must("SHOW search_path")
+    after = must("SELECT kafgres_cdc_drain(); SHOW search_path").splitlines()[-1]
+    assert records() == 1, errors()
+    assert after == before, "a mapping changed the search_path of the session draining it"
+
+
+def test_defining_or_previewing_a_mapping_does_not_change_the_callers_settings():
+    must("CREATE SCHEMA own_s AUTHORIZATION cdc_alice")
+    # IMMUTABLE, so planning the query runs it, even one that returns no rows.
+    out = as_role("cdc_alice", f"""
+        CREATE FUNCTION own_s.setter() RETURNS text IMMUTABLE LANGUAGE plpgsql AS
+        $$ BEGIN RETURN {SET_PATH}; END $$""")
+    assert out.returncode == 0, out.stderr
+    assert as_role("cdc_alice", add("m", "own_s.setter()")).returncode == 0
+    must("INSERT INTO public.own_src VALUES (1, 'x')")
+    before = must("SHOW search_path")
+    for call in (add("m", "own_s.setter()"), "SELECT count(*) FROM kafgres_preview_mapping('m', 'true')"):
+        assert must(f"{call}; SHOW search_path").splitlines()[-1] == before, call
+
+
+def test_a_preview_runs_the_mapping_as_its_owner():
+    must("INSERT INTO public.own_src VALUES (1, 'x')")
+    assert as_role("cdc_alice", add("m", "current_user")).returncode == 0
+    preview = "SELECT value FROM kafgres_preview_mapping('m', 'true')"
+    assert must(preview) == "cdc_alice", "the owner's expression ran as the superuser previewing it"
+
+    for role in ROLES:
+        must(f"GRANT EXECUTE ON FUNCTION kafgres_preview_mapping(text, text) TO {role}")
+    out = as_role("cdc_alice", preview)
+    assert out.returncode == 0 and out.stdout.strip() == "cdc_alice", out.stderr
+    # Bob's predicate would run with alice's privileges.
+    out = as_role("cdc_bob", preview)
+    assert out.returncode != 0 and "permission denied" in out.stderr, out.stderr
+
+
+def test_row_level_security_that_applies_to_the_owner_refuses_the_mapping():
+    """The WAL carries every row, whatever the owner's policies would show it."""
+    assert as_role("cdc_alice", add("before")).returncode == 0
+    must("ALTER TABLE public.own_src ENABLE ROW LEVEL SECURITY")
+    must("CREATE POLICY mine ON public.own_src FOR SELECT TO cdc_alice USING (val = 'mine')")
+
+    out = as_role("cdc_alice", add("after"))
+    assert out.returncode != 0 and "row-level security" in out.stderr, out.stderr
+    must("INSERT INTO public.own_src VALUES (1, 'someone else''s')")
+    must("SELECT kafgres_cdc_drain()")
+    assert records() == 0, "a row the owner may not see was rendered"
+    assert "row-level security" in errors()
+
+    # Policies do not apply to a role with BYPASSRLS, nor to a superuser.
+    must("ALTER ROLE cdc_alice BYPASSRLS")
+    assert as_role("cdc_alice", add("after")).returncode == 0
+    must("DELETE FROM kafgres_cdc_mappings WHERE mapping_name = 'before'")
+    must("INSERT INTO public.own_src VALUES (2, 'x')")
+    must("SELECT kafgres_cdc_drain()")
+    assert records() == 1, errors()
+
+
+def test_revoking_the_schema_stops_the_mapping():
+    must("CREATE SCHEMA own_s")
+    must("CREATE TABLE own_s.src (id int primary key, val text)")
+    must("GRANT USAGE ON SCHEMA own_s TO cdc_alice")
+    must("GRANT SELECT ON own_s.src TO cdc_alice")
+    out = as_role("cdc_alice", add("m", source="own_s.src"))
+    assert out.returncode == 0, out.stderr
+    must("INSERT INTO own_s.src VALUES (1, 'x')")
+    must("SELECT kafgres_cdc_drain()")
+    assert records() == 1, errors()
+    must("REVOKE USAGE ON SCHEMA own_s FROM cdc_alice")
+    must("INSERT INTO own_s.src VALUES (2, 'x')")
+    must("SELECT kafgres_cdc_drain()")
+    assert records() == 1, "a table in a schema the owner cannot use was rendered"
+    assert "permission denied" in errors()
+
+
+def test_the_owner_guard_tells_apart_roles_that_differ_only_in_case():
+    must('CREATE ROLE "Cdc_Alice" LOGIN')
+    try:
+        must('GRANT SELECT, INSERT, UPDATE ON kafgres_cdc_mappings TO "Cdc_Alice"')
+        must(add("m"))
+        must("UPDATE kafgres_cdc_mappings SET owner = 'cdc_alice' WHERE mapping_name = 'm'")
+        out = as_role("Cdc_Alice", "UPDATE kafgres_cdc_mappings SET value_expr = '1'")
+        assert out.returncode != 0 and "permission denied" in out.stderr, out.stderr
+        out = as_role("Cdc_Alice", "INSERT INTO kafgres_cdc_mappings (mapping_name, source_table, "
+                                   f"topic, value_expr) VALUES ('n', 'public.own_src', '{TOPIC}', '1')")
+        assert out.returncode == 0, out.stderr
+        assert owner_of("n") == '"Cdc_Alice"'
+    finally:
+        sql("DELETE FROM kafgres_cdc_mappings")
+        must('DROP OWNED BY "Cdc_Alice"')
+        must('DROP ROLE "Cdc_Alice"')
