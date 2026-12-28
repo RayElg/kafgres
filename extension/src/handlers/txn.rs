@@ -1416,7 +1416,9 @@ fn rebuild_abort_index_from_tail(
     let mut at = scan_from;
     let mut first_seen: HashMap<i64, i64> = HashMap::new();
     // ABORT markers with data before them, by producer: (first offset, marker offset, epoch),
-    // held until what follows shows whether the abort stood.
+    // held until what follows. One whose own Postgres transaction rolled back stays in the file,
+    // and its transaction may go on to write more and commit; or what follows is a later
+    // transaction's. Only the catalog tells them apart.
     let mut aborts: HashMap<i64, (i64, i64, i16)> = HashMap::new();
     while at < end {
         let slice = store
@@ -1458,7 +1460,13 @@ fn rebuild_abort_index_from_tail(
             }
             if !batch.is_control() {
                 if let Some(abort) = aborts.remove(&pid) {
-                    index_abort(topic_id, partition, pid, abort)?;
+                    // Rolled back or not, what follows is tracked from here: a client stops
+                    // filtering at the first ABORT marker, so no range may span one.
+                    if abort.2 != batch.producer_epoch()
+                        || !abort_was_rolled_back(topic_id, partition, pid, abort)?
+                    {
+                        index_abort(topic_id, partition, pid, abort)?;
+                    }
                 }
                 first_seen.entry(pid).or_insert(batch_base);
                 continue;
@@ -1466,9 +1474,7 @@ fn rebuild_abort_index_from_tail(
             match batch.control_type() {
                 Some(ControlBatchType::Commit) => {
                     first_seen.remove(&pid);
-                    // An ABORT whose own Postgres transaction rolled back stays in the file, and
-                    // a COMMIT may then end the same transaction. Or the COMMIT is of a later one
-                    // that wrote nothing here: only the catalog tells them apart.
+                    // The COMMIT may be of a later transaction that wrote nothing here.
                     if let Some(abort) = aborts.remove(&pid) {
                         if abort.2 != batch.producer_epoch()
                             || !abort_was_rolled_back(topic_id, partition, pid, abort)?

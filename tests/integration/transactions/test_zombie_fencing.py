@@ -1138,16 +1138,24 @@ def test_a_restart_does_not_contradict_the_outcome_of_a_transaction_with_a_stray
     the commit was acknowledged and stands; if the transaction is still open, it is aborted, and
     a later commit is refused rather than acknowledged and hidden."""
     from support.docker import compose
-    other, behind = f"{topic}-open", f"{topic}-behind"
-    sql(f"SELECT kafgres_create_topic('{other}', 2), kafgres_create_topic('{behind}', 2)")
+    other, behind, more, twice = (
+        f"{topic}-{s}" for s in ("open", "behind", "more", "twice"))
+    for name in (other, behind, more, twice):
+        sql(f"SELECT kafgres_create_topic('{name}', 2)")
     b = Broker()
     try:
-        ended, open_ = fail_expiry(b, topic), fail_expiry(b, other)
+        ended, open_, continued = (fail_expiry(b, t) for t in (topic, other, more))
         # As if the sweep's whole transaction had been lost, the settled outcome with it.
-        sql(f"UPDATE kafgres_txns SET forced_result = NULL WHERE producer_id IN ({ended[1]}, {open_[1]})")
+        sql(f"UPDATE kafgres_txns SET forced_result = NULL WHERE producer_id IN ({ended[1]}, {open_[1]}, {continued[1]})")
         assert high_watermark(topic) >= 2, "the failed expiry left no marker, so this tests nothing"
         assert b.end_txn(*ended, True) == NONE
         assert read_committed(topic) == [b"value"]
+        # The same, but the transaction wrote more after the stray marker and then committed.
+        txn, pid, epoch = continued
+        assert high_watermark(more) >= 2, "the failed expiry left no marker, so this tests nothing"
+        assert b.produce(3, txn, more, 0, txn_batch(b"more", pid, epoch, 1))[0] == NONE
+        assert b.end_txn(*continued, True) == NONE
+        assert read_committed(more) == [b"value", b"more"]
 
         # A real abort, then a commit that wrote nothing to partition 0, with the catalog's record
         # of both the data and the abort gone, as when a failover finds the WAL behind the log.
@@ -1161,9 +1169,20 @@ def test_a_restart_does_not_contradict_the_outcome_of_a_transaction_with_a_stray
         sql(f"DELETE FROM kafgres_txn_aborted WHERE producer_id = {pid}")
         sql(f"DELETE FROM kafgres_producer_batches WHERE producer_id = {pid} AND partition = 0")
 
+        # Two real aborts at one epoch, the catalog having the first but not yet the second.
+        txn = txn_id(twice)
+        pid, epoch = open_txn(b, txn, twice, b"first")
+        assert b.end_txn(txn, pid, epoch, False) == NONE
+        assert b.add_partitions(txn, pid, epoch, twice) == NONE
+        assert b.produce(3, txn, twice, 0, txn_batch(b"second", pid, epoch, 1))[0] == NONE
+        assert b.end_txn(txn, pid, epoch, False) == NONE
+        assert high_watermark(twice) == 4
+        sql(f"DELETE FROM kafgres_txn_aborted WHERE producer_id = {pid} AND first_offset = 2")
+        sql(f"DELETE FROM kafgres_producer_batches WHERE producer_id = {pid} AND base_offset = 2")
+
         # The restart scans from here, and a moved checkpoint would skip what it is to find.
         sql("UPDATE kafgres_partitions SET window_checkpoint = 0 WHERE topic_id IN "
-            f"(SELECT topic_id FROM kafgres_topics WHERE name IN ('{topic}', '{other}', '{behind}'))")
+            f"(SELECT topic_id FROM kafgres_topics WHERE name IN ('{topic}', '{other}', '{behind}', '{more}', '{twice}'))")
         b.close()
         compose("restart", "postgres", timeout=180, check=True)
         got, deadline = [], time.monotonic() + 60
@@ -1173,10 +1192,13 @@ def test_a_restart_does_not_contradict_the_outcome_of_a_transaction_with_a_stray
             except Exception:  # not listening yet
                 time.sleep(1)
         assert got == [b"value"], "an acknowledged commit was hidden"
+        assert read_committed(more) == [b"value", b"more"], "an acknowledged commit was hidden"
         b = Broker()
         assert b.end_txn(*open_, True) == INVALID_PRODUCER_EPOCH
         assert read_committed(other) == []
-        assert read_committed(behind) == [], "aborted records became visible"
+        for name in (behind, twice):
+            assert read_committed(name) == [], "aborted records became visible"
     finally:
         b.close()
-        sql(f"SELECT kafgres_drop_topic('{other}'), kafgres_drop_topic('{behind}')")
+        for name in (other, behind, more, twice):
+            sql(f"SELECT kafgres_drop_topic('{name}')")
