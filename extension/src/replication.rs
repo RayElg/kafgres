@@ -84,6 +84,8 @@ pub struct Follower {
     /// a partition that appears mid-connection, replayed from the WAL, is reconciled
     /// before its first fetch like any other.
     reconciled: std::collections::HashSet<(crate::storage::TopicId, i32)>,
+    /// Partitions left out because their local tail cannot be read, so each is logged once.
+    unreadable: std::collections::HashSet<(crate::storage::TopicId, i32)>,
 }
 
 impl Follower {
@@ -94,6 +96,7 @@ impl Follower {
             sock: None,
             correlation: 0,
             reconciled: std::collections::HashSet::new(),
+            unreadable: std::collections::HashSet::new(),
         }
     }
 
@@ -185,6 +188,7 @@ pub fn reconcile_epoch(
     &mut self,
     store: &mut dyn crate::storage::LogStore,
     want: &[(crate::storage::TopicId, String, i32, i64, i32)],
+    still_following: &impl Fn() -> Result<(), String>,
 ) -> Result<i64, String> {
     let mut topics: Vec<OffsetForLeaderTopic> = Vec::new();
     for (_topic_id, name, partition, _, epoch) in want {
@@ -234,6 +238,7 @@ pub fn reconcile_epoch(
                 .high_watermark(*topic_id, part.partition)
                 .map_err(|e| format!("replication: {e}"))?;
             if part.end_offset < ours {
+                still_following()?;
                 truncated += store
                     .truncate_to(*topic_id, part.partition, part.end_offset)
                     .map_err(|e| format!("replication: {e}"))?;
@@ -310,9 +315,9 @@ pub fn fetch_from(
     // Against the last stable offset, not the high watermark: the follower copies only what
     // has committed, so an open transaction is not lag. A partition the leader did not
     // answer, answered with an error, or left without offsets once its response budget ran
-    // out, leaves the reading incomplete.
+    // out, leaves the reading incomplete, as does one left out of `want` as unreadable.
     let mut lag = 0i64;
-    let mut complete = true;
+    let mut complete = self.unreadable.is_empty();
     for (_, name, partition, from, _) in want {
         let part = response
             .responses
@@ -471,7 +476,7 @@ fn with_current_ends(store: &mut dyn crate::storage::LogStore, want: Want) -> Wa
 impl Follower {
     /// One round: reconcile epochs if this connection has not yet, then pull until the
     /// leader answers a Fetch with nothing or `ROUND_BUDGET` is spent. `still_following`
-    /// is consulted between fetches so a promotion ends the round at once. Returns the
+    /// is consulted before each truncation and between fetches so a promotion ends the round at once. Returns the
     /// number of batches applied; any error has already dropped the connection.
     ///
     /// The partition list is read in its own short transaction; the pulling is not in
@@ -494,14 +499,41 @@ impl Follower {
             return Ok(0);
         }
 
-        let unreconciled: Want = want
-            .iter()
-            .filter(|(id, _, part, _, _)| !self.reconciled.contains(&(*id, *part)))
-            .cloned()
-            .collect();
+        // Reconciled with the epoch of the local tail, not the leader_epoch the WAL replicated:
+        // a rejoined old primary's tail was written under its own epoch.
+        let mut unreconciled: Want = Vec::new();
+        let mut unreadable: Vec<(crate::storage::TopicId, i32)> = Vec::new();
+        for (id, name, part, end, epoch) in &want {
+            if self.reconciled.contains(&(*id, *part)) {
+                continue;
+            }
+            match store.last_batch_epoch(*id, *part) {
+                Ok(local) => {
+                    unreconciled.push((*id, name.clone(), *part, *end, local.unwrap_or(*epoch)))
+                }
+                // Do not fall back to the replicated epoch: the leader would answer for its own
+                // tail, and records it never had would be kept here (I5). This partition is not
+                // followed until its tail can be read; the others still are.
+                Err(e) => {
+                    if self.unreadable.insert((*id, *part)) {
+                        log!(
+                            "kafgres: WARNING: follower cannot read the end of topic {name:?} \
+                             partition {part}, so it is not followed until it can: {e}"
+                        );
+                    }
+                    unreadable.push((*id, *part));
+                }
+            }
+        }
+        want.retain(|(id, _, part, _, _)| !unreadable.contains(&(*id, *part)));
+        self.unreadable.retain(|k| unreadable.contains(k));
+        if want.is_empty() {
+            clear_lag();
+            return Ok(0);
+        }
         if !unreconciled.is_empty() {
             self.socket()?;
-            let cut = self.reconcile_epoch(&mut *store, &unreconciled)?;
+            let cut = self.reconcile_epoch(&mut *store, &unreconciled, &still_following)?;
             self.reconciled
                 .extend(unreconciled.iter().map(|(id, _, part, _, _)| (*id, *part)));
             if cut > 0 {
@@ -517,6 +549,7 @@ impl Follower {
             if pulled.is_empty() {
                 break;
             }
+            still_following()?;
             applied += apply(&mut *store, &pulled)?;
             still_following()?;
             if started.elapsed() >= ROUND_BUDGET {

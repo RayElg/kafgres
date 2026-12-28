@@ -249,6 +249,8 @@ class Connection:
             return 2 if api_version >= 3 else 1
         if api_key == END_TXN:
             return 2 if api_version >= 3 else 1
+        if api_key == INIT_PRODUCER_ID:
+            return 2 if api_version >= 2 else 1
         if api_key == PRODUCE:
             return 2 if api_version >= 9 else 1
         if api_key == OFFSET_FETCH:

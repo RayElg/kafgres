@@ -118,6 +118,11 @@ fn compact_topic(store: &mut dyn crate::storage::LogStore, topic_id: u32) -> Res
 
     let mut removed = 0u64;
     for partition in partitions {
+        // Its abort index may lack rows the reconcile would rebuild: an aborted record would
+        // be judged committed and supersede the committed value of its key.
+        if crate::storage::fence::is_fenced(topic_id, partition) {
+            continue;
+        }
         match store.compact(topic_id, partition) {
             Ok(n) => removed += n,
             Err(crate::storage::StoreError::NotImplemented(_)) => {

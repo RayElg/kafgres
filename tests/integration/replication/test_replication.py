@@ -253,3 +253,37 @@ def test_a_diverged_follower_truncates_rather_than_stalls(fresh_standby, topic):
         "promoted, would serve data no consumer ever saw from the real leader — the "
         "silent divergence this phase exists to prevent"
     )
+
+
+def test_a_follower_does_not_guess_the_epoch_of_a_tail_it_cannot_read(fresh_standby, topic):
+    """On a new connection it asks the leader where its own tail's epoch ended. Without reading
+    the tail it cannot ask, and asking about another epoch would keep records the leader lacks."""
+    assert produce(PRIMARY, topic, ["one"]).returncode == 0
+    tid = sql("postgres", f"SELECT topic_id FROM kafgres_topics WHERE name = '{topic}'")
+    find = f'find "$PGDATA/kafgres" -path "*/{tid}-0/*.log" -o -path "*/{tid}/0/*.log"'
+
+    def standby(cmd):
+        return compose("exec", "-T", "-u", "root", "standby", "bash", "-c", cmd).stdout.strip()
+
+    def wait(check, what, timeout_s=60):
+        deadline = time.time() + timeout_s
+        while not check():
+            assert time.time() < deadline, what
+            time.sleep(1)
+
+    size = lambda: int(standby(f"{find} | xargs -r cat | wc -c") or 0)
+    wait(lambda: size() > 0, "the follower never copied the first record")
+    first = size()
+    standby(f"{find} | xargs chmod 000")
+    try:
+        compose("restart", "postgres", timeout=180, check=True)
+        wait(lambda: "cannot read the end of topic" in compose("logs", "standby").stdout,
+             "the follower did not report the unreadable log")
+        wait(lambda: produce(PRIMARY, topic, ["two"]).returncode == 0, "the primary did not return")
+        time.sleep(3)
+        assert sql("standby", "SELECT count(*) FROM kafgres_follower_lag()") == "0", \
+            "a partition that is not followed was left out of the lag"
+        assert size() == first, "it followed a partition whose tail it could not read"
+    finally:
+        standby(f"{find} | xargs chmod 600")
+    wait(lambda: size() > first, "it did not resume once the log could be read")

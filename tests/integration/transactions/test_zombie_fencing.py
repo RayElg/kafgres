@@ -1032,3 +1032,173 @@ def test_every_transaction_partition_row_names_a_partition_that_exists(topic):
         assert b.end_txn(txn, pid, epoch, False) == NONE
     finally:
         b.close()
+
+
+def test_more_aborted_transactions_over_one_offset_than_one_fetch_caps_are_all_filtered(topic):
+    """More transactions open at once than the per-Fetch abort cap, all aborted: every abort
+    reaching the first batch served is listed, so none of them is read as committed."""
+    b = Broker()
+    try:
+        open_txns = []
+        for i in range(1050):
+            txn = f"{topic}-{i}"
+            pid, epoch = b.init_pid(txn)
+            assert b.add_partitions(txn, pid, epoch, topic) == NONE
+            assert b.produce(3, txn, topic, 0, txn_batch(b"aborted", pid, epoch, 0))[0] == NONE
+            open_txns.append((txn, pid, epoch))
+        for txn, pid, epoch in open_txns:
+            assert b.end_txn(txn, pid, epoch, False) == NONE
+        after = record_batch([b"after"], producer_id=-1, producer_epoch=-1, base_sequence=-1)
+        assert b.produce(3, None, topic, 0, after)[0] == NONE
+        assert read_committed(topic, timeout_ms=15000) == [b"after"]
+        got = sql(f"SELECT string_agg(convert_from(value, 'UTF8'), ',') FROM kafgres_read('{topic}', 0)")
+        assert got == "after"
+    finally:
+        b.close()
+
+
+TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53
+
+
+def test_a_transactional_produce_needs_write_on_its_transactional_id(topic):
+    """Knowing another producer's id and epoch must not be enough to join its transaction."""
+    b = Broker()
+    txn = txn_id(topic)
+    try:
+        sql("DELETE FROM kafgres_acls")
+        sql(f"SELECT kafgres_add_acl('User:ANONYMOUS', 'WRITE', 'TOPIC', '{topic}')")
+        sql(f"SELECT kafgres_add_acl('User:ANONYMOUS', 'WRITE', 'TRANSACTIONAL_ID', '{txn}')")
+        sql("ALTER SYSTEM SET kafgres.sasl_required = off")
+        sql("ALTER SYSTEM SET kafgres.acls_enabled = on")
+        sql("SELECT pg_reload_conf()")
+        time.sleep(2)
+        pid, epoch = open_txn(b, txn, topic, b"mine")
+
+        sql("DELETE FROM kafgres_acls WHERE resource_type = 'TRANSACTIONAL_ID'")
+        time.sleep(2)
+        before = high_watermark(topic)
+        for version in (3, 12):
+            err, _ = b.produce(version, txn, topic, 0, txn_batch(b"injected", pid, epoch, 1))
+            assert err == TRANSACTIONAL_ID_AUTHORIZATION_FAILED, f"v{version}: {err}"
+        assert high_watermark(topic) == before, "an unauthorized batch was appended"
+
+        # As Kafka: only a batch that is transactional needs it.
+        plain = record_batch([b"plain"], producer_id=-1, producer_epoch=-1, base_sequence=-1)
+        assert b.produce(3, txn, topic, 0, plain)[0] == NONE
+    finally:
+        sql("DELETE FROM kafgres_acls")
+        sql("ALTER SYSTEM RESET kafgres.acls_enabled")
+        sql("ALTER SYSTEM RESET kafgres.sasl_required")
+        sql("SELECT pg_reload_conf()")
+        time.sleep(2)
+        b.close()
+
+
+def fail_expiry(b, topic):
+    """An expired transaction over both partitions whose expiry fails on the second, after its
+    ABORT marker is in the first."""
+    txn = txn_id(topic)
+    pid, epoch = b.init_pid(txn)
+    assert b.add_partitions(txn, pid, epoch, topic, (0, 1)) == NONE
+    for part in (0, 1):
+        assert b.produce(3, txn, topic, part, txn_batch(b"value", pid, epoch, 0))[0] == NONE
+    sql("""CREATE OR REPLACE FUNCTION zf_fail() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN IF NEW.partition = 1 THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$""")
+    sql("CREATE OR REPLACE TRIGGER zf_fail BEFORE INSERT ON kafgres_txn_aborted "
+        "FOR EACH ROW EXECUTE FUNCTION zf_fail()")
+    try:
+        sql(f"UPDATE kafgres_txns SET timeout_ms = 1000, started_at = started_at - 60000 "
+            f"WHERE producer_id = {pid}")
+        sql("SELECT kafgres_expire_transactions()")
+        # Not due again while the test looks at what the failure left.
+        sql(f"UPDATE kafgres_txns SET timeout_ms = 600000 WHERE producer_id = {pid}")
+    finally:
+        sql("DROP TRIGGER zf_fail ON kafgres_txn_aborted")
+        sql("DROP FUNCTION zf_fail()")
+    assert sql(f"SELECT state FROM kafgres_txns WHERE producer_id = {pid}") == "ongoing"
+    return txn, pid, epoch
+
+
+def test_a_commit_after_a_failed_expiry_is_refused(topic):
+    """The ABORT marker already in one partition's segment file cannot be withdrawn."""
+    b = Broker()
+    try:
+        txn, pid, epoch = fail_expiry(b, topic)
+        assert b.end_txn(txn, pid, epoch, True) == INVALID_PRODUCER_EPOCH
+        assert sql(f"SELECT state FROM kafgres_txns WHERE producer_id = {pid}") == "aborted"
+        assert read_committed(topic) == []
+    finally:
+        b.close()
+
+
+@pytest.mark.skipif(sql("SHOW kafgres.storage_engine") != "segment",
+                    reason="the table engine rolls a marker back with its transaction")
+def test_a_restart_does_not_contradict_the_outcome_of_a_transaction_with_a_stray_abort(topic):
+    """The restart finds an ABORT marker the catalog has no record of. If a COMMIT followed it,
+    the commit was acknowledged and stands; if the transaction is still open, it is aborted, and
+    a later commit is refused rather than acknowledged and hidden."""
+    from support.docker import compose
+    other, behind, more, twice = (
+        f"{topic}-{s}" for s in ("open", "behind", "more", "twice"))
+    for name in (other, behind, more, twice):
+        sql(f"SELECT kafgres_create_topic('{name}', 2)")
+    b = Broker()
+    try:
+        ended, open_, continued = (fail_expiry(b, t) for t in (topic, other, more))
+        # As if the sweep's whole transaction had been lost, the settled outcome with it.
+        sql(f"UPDATE kafgres_txns SET forced_result = NULL WHERE producer_id IN ({ended[1]}, {open_[1]}, {continued[1]})")
+        assert high_watermark(topic) >= 2, "the failed expiry left no marker, so this tests nothing"
+        assert b.end_txn(*ended, True) == NONE
+        assert read_committed(topic) == [b"value"]
+        # The same, but the transaction wrote more after the stray marker and then committed.
+        txn, pid, epoch = continued
+        assert high_watermark(more) >= 2, "the failed expiry left no marker, so this tests nothing"
+        assert b.produce(3, txn, more, 0, txn_batch(b"more", pid, epoch, 1))[0] == NONE
+        assert b.end_txn(*continued, True) == NONE
+        assert read_committed(more) == [b"value", b"more"]
+
+        # A real abort, then a commit that wrote nothing to partition 0, with the catalog's record
+        # of both the data and the abort gone, as when a failover finds the WAL behind the log.
+        txn = txn_id(behind)
+        pid, epoch = open_txn(b, txn, behind, b"aborted")
+        assert b.end_txn(txn, pid, epoch, False) == NONE
+        assert b.add_partitions(txn, pid, epoch, behind, (0, 1)) == NONE
+        assert b.produce(3, txn, behind, 1, txn_batch(b"later", pid, epoch, 0))[0] == NONE
+        assert b.end_txn(txn, pid, epoch, True) == NONE
+        assert high_watermark(behind) == 3, "no COMMIT marker beside the ABORT"
+        sql(f"DELETE FROM kafgres_txn_aborted WHERE producer_id = {pid}")
+        sql(f"DELETE FROM kafgres_producer_batches WHERE producer_id = {pid} AND partition = 0")
+
+        # Two real aborts at one epoch, the catalog having the first but not yet the second.
+        txn = txn_id(twice)
+        pid, epoch = open_txn(b, txn, twice, b"first")
+        assert b.end_txn(txn, pid, epoch, False) == NONE
+        assert b.add_partitions(txn, pid, epoch, twice) == NONE
+        assert b.produce(3, txn, twice, 0, txn_batch(b"second", pid, epoch, 1))[0] == NONE
+        assert b.end_txn(txn, pid, epoch, False) == NONE
+        assert high_watermark(twice) == 4
+        sql(f"DELETE FROM kafgres_txn_aborted WHERE producer_id = {pid} AND first_offset = 2")
+        sql(f"DELETE FROM kafgres_producer_batches WHERE producer_id = {pid} AND base_offset = 2")
+
+        # The restart scans from here, and a moved checkpoint would skip what it is to find.
+        sql("UPDATE kafgres_partitions SET window_checkpoint = 0 WHERE topic_id IN "
+            f"(SELECT topic_id FROM kafgres_topics WHERE name IN ('{topic}', '{other}', '{behind}', '{more}', '{twice}'))")
+        b.close()
+        compose("restart", "postgres", timeout=180, check=True)
+        got, deadline = [], time.monotonic() + 60
+        while not got and time.monotonic() < deadline:
+            try:
+                got = read_committed(topic)
+            except Exception:  # not listening yet
+                time.sleep(1)
+        assert got == [b"value"], "an acknowledged commit was hidden"
+        assert read_committed(more) == [b"value", b"more"], "an acknowledged commit was hidden"
+        b = Broker()
+        assert b.end_txn(*open_, True) == INVALID_PRODUCER_EPOCH
+        assert read_committed(other) == []
+        for name in (behind, twice):
+            assert read_committed(name) == [], "aborted records became visible"
+    finally:
+        b.close()
+        for name in (other, behind, more, twice):
+            sql(f"SELECT kafgres_drop_topic('{name}')")

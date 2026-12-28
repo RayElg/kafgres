@@ -123,6 +123,7 @@ unsafe fn change_in(
     json_bytes(&mut line, schema);
     line.extend_from_slice(br#","table":"#);
     json_bytes(&mut line, table);
+    line.extend_from_slice(format!(r#","relid":{}"#, rel.rd_id.to_u32()).as_bytes());
     line.extend_from_slice(br#","cols":"#);
     line.extend_from_slice(&cols_json);
     line.extend_from_slice(br#","new":"#);

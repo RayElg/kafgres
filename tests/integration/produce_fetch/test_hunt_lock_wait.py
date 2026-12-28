@@ -339,6 +339,7 @@ class Holder:
 
     def __init__(self, table="kafgres_offsets"):
         self.table = table
+        self.lock = threading.Lock()
 
     def __enter__(self):
         self.p = subprocess.Popen(
@@ -351,10 +352,12 @@ class Holder:
         return self
 
     def release(self):
-        if self.p.poll() is None:
-            self.p.stdin.write("ROLLBACK;\n\\q\n")
-            self.p.stdin.flush()
-            self.p.wait(timeout=30)
+        # A timer may be releasing it too: the second waits, and finds the session gone.
+        with self.lock:
+            if self.p.poll() is None:
+                self.p.stdin.write("ROLLBACK;\n\\q\n")
+                self.p.stdin.flush()
+                self.p.wait(timeout=30)
         return time.monotonic()
 
     def __exit__(self, *exc):

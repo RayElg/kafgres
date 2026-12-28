@@ -173,6 +173,19 @@ pub fn handle(
     let segment = crate::storage_engine_guc() == "segment";
     LANDED.with(|l| *l.borrow_mut() = segment.then(HashMap::new));
 
+    // Before any lock on the transaction, which a denied caller must not be able to hold.
+    if let Some(transactional_id) = req.transactional_id.as_deref() {
+        if any_transactional_batch(req) {
+            if let Err(code) = authz.check(
+                crate::acl::Operation::Write,
+                crate::acl::ResourceType::TransactionalId,
+                transactional_id,
+            ) {
+                return Ok(refused_whole(req, code));
+            }
+        }
+    }
+
     // Outside the savepoint below: rolling it back releases row locks taken inside it, and a
     // sweep could then abort a transaction whose batch already landed in a segment file.
     super::txn::forget_held();
@@ -199,6 +212,38 @@ pub fn handle(
                 }
             }
         }),
+    }
+}
+
+/// The response when the whole request is refused: every partition gets `code`.
+fn refused_whole(req: &ProduceRequest, code: ErrorCode) -> ProduceOutcome {
+    let responses = req
+        .topic_data
+        .iter()
+        .map(|t| TopicProduceResponse {
+            name: t.name.clone(),
+            topic_id: t.topic_id.clone(),
+            partition_responses: t
+                .partition_data
+                .iter()
+                .map(|p| PartitionProduceResponse {
+                    index: p.index,
+                    error_code: code.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    ProduceOutcome {
+        // acks=0 reads no reply.
+        response: (req.acks != ACKS_NONE)
+            .then(|| ProduceResponse { responses, throttle_time_ms: 0, ..Default::default() }),
+        appended: Vec::new(),
+        bytes: 0,
     }
 }
 
@@ -545,6 +590,8 @@ fn plan_partition(
     records: Option<&kafgres_codec::bytes::Bytes>,
     txn: TxnCtx<'_>,
 ) -> Result<PartitionPlan, AppendError> {
+    // Before the window check, whose rebuild reads the log and would answer REQUEST_TIMED_OUT.
+    crate::storage::fence::check(tid, index).map_err(AppendError::Store)?;
     let mut batches: Vec<(RecordBatch, Decision)> = Vec::new();
     let Some(records) = records.filter(|r| !r.is_empty()) else {
         return Ok(PartitionPlan {
@@ -733,6 +780,11 @@ fn write_partition(
             Decision::Plain => None,
             Decision::Append(idem) => Some(idem),
             Decision::Duplicate { base_offset } => {
+                // Not the open transaction's `first_offset`: below produce v12 the epoch is
+                // the same across transactions, so this may be a batch of one already
+                // committed, which an abort would then hide. A batch of the open one was
+                // stamped with its window row, or by `rebuild_window` after a crash (which
+                // needs the partition's row: a v12+ produce that lost it is not re-registered).
                 base.get_or_insert(*base_offset);
                 continue;
             }
