@@ -5,8 +5,8 @@ use crate::ddl::run_ddl;
 
 pub fn init_220() {
     // No default while the column is added: this runs as a superuser, and a default would
-    // make every mapping that predates the column the superuser's. Those stay NULL, and
-    // render nothing until a superuser sets their owner.
+    // make every mapping that predates the column the superuser's. Those stay NULL: they keep
+    // rendering as a superuser, as they did, and can still be told apart to be given an owner.
     run_ddl(
         "ALTER TABLE kafgres_cdc_mappings ADD COLUMN IF NOT EXISTS owner regrole",
         "add cdc mapping owner column",

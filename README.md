@@ -196,10 +196,12 @@ runs.
   the consumer `GROUP`, and `TxnOffsetCommit` requires `READ` on each `TOPIC`. Grant
   `WRITE` on each `TRANSACTIONAL_ID` before upgrading so existing producers keep working:
   `SELECT kafgres_add_acl('User:<role>', 'WRITE', 'TRANSACTIONAL_ID', '<id>');`.
-- **From 0.3.x, with CDC mappings (required step):** existing mappings have no owner and
-  render nothing until a superuser sets one with
-  `UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '<name>';`.
-  Until then the CDC slot does not advance and Postgres retains WAL until the disk fills
+- **From 0.3.x, with CDC mappings:** existing mappings have no owner. They keep rendering
+  as a superuser, as before, and the log names each one when the CDC worker starts. Give each
+  the role it should render as with
+  `UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '<name>';`; until
+  then only a superuser can change it. Expressions now run in a security-restricted context,
+  so one that creates a temporary table or changes role fails
   ([docs/producing.md](docs/producing.md#who-may-produce)).
 - **From 0.3.x, on the segment engine:** sealed segments with trailing partial bytes left by a
   pre-upgrade write failure (`ENOSPC`/`EIO`) or stale index entries now fail

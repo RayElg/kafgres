@@ -125,11 +125,12 @@ Do not grant direct `INSERT`, `UPDATE`, or
 manage the table on the caller's behalf.
 
 A mapping made before owners were recorded (an install upgraded from 0.3.x) has no owner.
-It renders nothing, and holds the CDC slot whatever its `on_error`, until a superuser
-assigns the role it should render as. While it holds the slot, the slot's
-`confirmed_flush_lsn` does not advance, so Postgres keeps all WAL from that point and the
-disk fills. No change is lost: once the owner is set, the mapping renders everything
-since. Assign owners as part of the upgrade:
+It keeps rendering as the bootstrap superuser, as it did before the upgrade, so its
+expressions, and any function they call, run with a superuser's rights. The log names each
+one when the CDC worker starts, and only a superuser can redefine, remove, snapshot or
+preview it. Its expressions do run in the security-restricted context, so one that creates
+a temporary table or changes role now fails via `on_error`. Assign the role each should
+render as:
 
 ```sql
 SELECT mapping_name FROM kafgres_cdc_mappings WHERE owner IS NULL;

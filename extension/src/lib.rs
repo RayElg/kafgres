@@ -836,6 +836,9 @@ pub unsafe extern "C-unwind" fn kafgres_cdc_worker_main(_arg: pg_sys::Datum) {
                 continue;
             }
             log!("kafgres: CDC worker ready");
+            if let Err(e) = BackgroundWorker::transaction(cdc::warn_ownerless) {
+                log!("kafgres: CDC: {e}");
+            }
         }
 
         // Not wrapped in `atomically`: an ephemeral slot is only cleaned up at top-level

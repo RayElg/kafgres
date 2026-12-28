@@ -191,10 +191,9 @@ def eventually(check, timeout=30):
         time.sleep(0.5)
 
 
-def test_a_mapping_without_an_owner_renders_nothing_until_a_superuser_sets_one():
-    """What an upgrade leaves: a mapping made before owners were recorded. It must not render
-    as the superuser that ran the migration, must not be claimable by another role, and its
-    changes must wait in the slot rather than be lost."""
+def test_a_mapping_without_an_owner_keeps_rendering_and_only_a_superuser_may_touch_it():
+    """What an upgrade leaves: a mapping made before owners were recorded. It renders as a
+    superuser, as it did before, and no other role may claim, change, remove or make one."""
     role = "cdc_claimer"
     topic = "cdc-ownerless-topic"
     sql("DELETE FROM kafgres_cdc_mappings WHERE mapping_name = 'ownerless'")
@@ -210,15 +209,24 @@ def test_a_mapping_without_an_owner_renders_nothing_until_a_superuser_sets_one()
                "kafgres_remove_mapping(text)", "kafgres_snapshot_mapping(text)"):
         sql(f"GRANT EXECUTE ON FUNCTION {fn} TO {role}")
     sql(f"GRANT SELECT ON kafgres_topics, public.ownerless_src TO {role}")
-    sql(f"GRANT SELECT, DELETE ON kafgres_cdc_mappings TO {role}")
+    sql(f"GRANT SELECT, INSERT, UPDATE, DELETE ON kafgres_cdc_mappings TO {role}")
     try:
         sql("SELECT kafgres_cdc_create_slot()")
         sql(f"""INSERT INTO kafgres_cdc_mappings (mapping_name, source_table, topic, value_expr, owner)
                 VALUES ('ownerless', 'public.ownerless_src', '{topic}',
-                        $$(SELECT string_agg(s, ',') FROM public.ownerless_secret)$$, NULL)""")
+                        $$current_user || ' ' || (SELECT string_agg(s, ',') FROM public.ownerless_secret)$$,
+                        NULL)""")
+        # Once through the slot, once through a snapshot.
         sql("INSERT INTO public.ownerless_src VALUES (1)")
         sql("SELECT kafgres_cdc_drain(100)")
-        assert span_of(topic) == 0, "an ownerless mapping rendered"
+        eventually(lambda: span_of(topic) == 1)
+        sql("SELECT kafgres_snapshot_mapping('ownerless')")
+        eventually(lambda: sql("SELECT snapshot FROM kafgres_cdc_mappings "
+                               "WHERE mapping_name = 'ownerless'") == "done")
+        assert span_of(topic) == 2
+        assert sql(f"SELECT DISTINCT convert_from(value, 'UTF8') FROM kafgres_read('{topic}')") \
+            == "postgres TOP-SECRET-ROW"
+        assert sql("SELECT owner IS NULL FROM kafgres_cdc_mappings WHERE mapping_name = 'ownerless'") == "t"
         assert sql("SELECT count(*) FROM kafgres_cdc_errors WHERE mapping_name = 'ownerless'") == "0"
 
         for statement in (
@@ -226,15 +234,23 @@ def test_a_mapping_without_an_owner_renders_nothing_until_a_superuser_sets_one()
             "SELECT kafgres_remove_mapping('ownerless')",
             "SELECT kafgres_snapshot_mapping('ownerless')",
             "DELETE FROM kafgres_cdc_mappings WHERE mapping_name = 'ownerless'",
+            "UPDATE kafgres_cdc_mappings SET value_expr = 'new.id::text' WHERE mapping_name = 'ownerless'",
+            f"UPDATE kafgres_cdc_mappings SET owner = '{role}' WHERE mapping_name = 'ownerless'",
+            f"""INSERT INTO kafgres_cdc_mappings (mapping_name, source_table, topic, value_expr, owner)
+                VALUES ('ownerless2', 'public.ownerless_src', '{topic}', 'new.id::text', NULL)""",
         ):
             r = psql_as(role, statement)
             assert r.returncode != 0 and "permission denied" in r.stderr.lower(), (statement, r.stderr)
         assert sql("SELECT count(*) FROM kafgres_cdc_mappings WHERE mapping_name = 'ownerless'") == "1"
 
-        # The held change renders once an owner is set, as that owner.
-        sql("UPDATE kafgres_cdc_mappings SET owner = 'postgres' WHERE mapping_name = 'ownerless'")
+        # Given an owner, it renders as that role, which may not read the other table.
+        sql(f"UPDATE kafgres_cdc_mappings SET owner = '{role}', on_error = 'skip' "
+            "WHERE mapping_name = 'ownerless'")
+        sql("INSERT INTO public.ownerless_src VALUES (2)")
         sql("SELECT kafgres_cdc_drain(100)")
-        eventually(lambda: span_of(topic) == 1)
+        eventually(lambda: sql("SELECT count(*) FROM kafgres_cdc_errors "
+                               "WHERE mapping_name = 'ownerless'") == "1")
+        assert span_of(topic) == 2
     finally:
         sql("DELETE FROM kafgres_cdc_mappings WHERE mapping_name = 'ownerless'")
         sql("DELETE FROM kafgres_cdc_errors WHERE mapping_name = 'ownerless'")

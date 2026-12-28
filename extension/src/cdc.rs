@@ -1468,8 +1468,7 @@ struct Mapping {
     key_expr: Option<String>,
     filter_expr: Option<String>,
     on_error: String,
-    /// None for a mapping made before owners were recorded: it renders nothing until a
-    /// superuser sets one.
+    /// None for a mapping made before owners were recorded: see [`owner_role`].
     owner: Option<pg_sys::Oid>,
     /// The last change this mapping rendered, so a replay held for another mapping skips it.
     delivered: Option<Pos>,
@@ -1519,16 +1518,13 @@ fn current_role_name() -> Result<String, String> {
         .ok_or_else(|| "could not determine current_user".to_string())
 }
 
-/// The owner's role oid, current name, and whether it is a superuser.
+/// The role a mapping renders as: its oid, current name, and whether it is a superuser.
+///
+/// A mapping with no owner predates owners and renders as the bootstrap superuser, as it did
+/// then, so an upgrade does not stop it. Only a superuser can make or change one: see
+/// `refuse_unless_owner` and the owner guard trigger.
 fn owner_role(m: &Mapping) -> Result<(pg_sys::Oid, String, bool), String> {
-    let Some(owner_oid) = m.owner else {
-        return Err(format!(
-            "mapping {:?} has no owner, so it renders nothing; a superuser must set one with \
-             UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '{}'",
-            m.name,
-            m.name.replace('\'', "''")
-        ));
-    };
+    let owner_oid = m.owner.unwrap_or(pg_sys::Oid::from(pg_sys::BOOTSTRAP_SUPERUSERID));
     let found: Option<(String, bool)> = Spi::connect(|client| {
         let rows = client.select(
             "SELECT rolname::text, rolsuper FROM pg_catalog.pg_roles WHERE oid = $1",
@@ -1555,6 +1551,19 @@ fn with_latest_snapshot<T>(f: impl FnOnce() -> T) -> T {
     let out = f();
     unsafe { pg_sys::PopActiveSnapshot() };
     out
+}
+
+/// Names each enabled mapping that has no owner, for a superuser to give it one.
+pub fn warn_ownerless() -> Result<(), String> {
+    for m in load_mappings()?.iter().filter(|m| m.owner.is_none()) {
+        warning!(
+            "kafgres: CDC mapping {:?} has no owner, so it renders as a superuser; set one with \
+             UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '{}'",
+            m.name,
+            m.name.replace('\'', "''")
+        );
+    }
+    Ok(())
 }
 
 fn load_mappings() -> Result<Vec<Mapping>, String> {
@@ -1804,11 +1813,6 @@ fn render_phase(
     columns: &[(String, String)],
     changes: &str,
 ) -> Result<Option<(Target, Vec<(Option<String>, Option<String>)>)>, String> {
-    // Pre-upgrade ownerless mapping: not dead-lettered even under 'skip' — the
-    // changes are fine and render once a superuser assigns an owner.
-    if m.owner.is_none() {
-        return Err(owner_role(m).unwrap_err());
-    }
     let resolved = owner_role(m).and_then(|(_, owner_name, owner_is_super)| {
         resolve_topic(&m.topic).and_then(|t| {
             // Checked on every render, so revoking the owner's WRITE stops the mapping as it
@@ -2253,14 +2257,11 @@ enum Step {
 }
 
 /// Why a snapshot cannot run until someone steps in, as opposed to a failure worth retrying.
-/// A mapping with no owner yet is not refused: it waits for one, whatever its `on_error`.
 fn snapshot_refused(m: &Mapping) -> Result<Option<String>, String> {
-    let Some(owner) = m.owner else {
-        return Ok(None);
+    let owner = match owner_role(m) {
+        Ok((oid, _, _)) => oid,
+        Err(e) => return Ok(Some(e)),
     };
-    if let Err(e) = owner_role(m) {
-        return Ok(Some(e));
-    }
     let table = qualified(&m.source);
     let Some(relid) = read_one::<pg_sys::Oid>(
         "SELECT pg_catalog.to_regclass($1)::oid",

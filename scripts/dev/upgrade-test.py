@@ -5,7 +5,7 @@
 
 Seeds a volume under the tagged release, restarts it on the current build, and checks the
 same records, group offsets and timestamp lookups before and after
-`ALTER EXTENSION kafgres UPDATE`. Runs on ports 15432 and 19092, beside the dev stack.
+`ALTER EXTENSION kafgres UPDATE`, and that a CDC mapping keeps producing throughout. Runs on ports 15432 and 19092, beside the dev stack.
 Needs Docker and the `kafgres-clients` image.
 """
 import argparse
@@ -160,6 +160,35 @@ def seed(engine):
         sql("BEGIN; SELECT kafgres_produce('up-sql', 'kx', 'rolled-back'); ROLLBACK")
 
 
+def seed_cdc():
+    """A mapping made by the old release, whose value needs the superuser it rendered as."""
+    sql("CREATE TABLE up_orders (id int PRIMARY KEY)")
+    sql("CREATE TABLE up_names (id int PRIMARY KEY, name text)")
+    sql("INSERT INTO up_names SELECT g, 'n' || g FROM generate_series(1, 9) g")
+    sql("SELECT kafgres_create_topic('up-cdc', 1)")
+    sql("""SELECT kafgres_add_mapping('up-map', 'public.up_orders', 'up-cdc',
+             $$current_user || ' ' || (SELECT name FROM public.up_names n
+                                        WHERE n.id = (new.id)::int)$$, NULL, NULL)""")
+    wait_for(lambda: sql("SELECT kafgres_slot_ready(0)") == "slot ready", "the CDC slot")
+    capture(1)
+
+
+def capture(i):
+    """Change row i; the mapping must have produced it, and every row before it, once."""
+    sql(f"INSERT INTO up_orders VALUES ({i})")
+    want = [f"postgres n{n}" for n in range(1, i + 1)]
+    values = lambda: kcat("-C", "-t", "up-cdc", "-o", "beginning", "-e", "-q",
+                          "-f", "%s\n").stdout.splitlines()
+    wait_for(lambda: values() == want, f"change {i} on up-cdc")
+
+
+def wait_for(check, what):
+    deadline = time.time() + 60
+    while not check():
+        assert time.time() < deadline, f"timed out waiting for {what}"
+        time.sleep(1)
+
+
 def snapshot(engine):
     topics = ["up-plain", "up-compact"] + (["up-sql"] if engine == "segment" else [])
     ts = timestamps("up-plain", 0)
@@ -220,6 +249,7 @@ def main():
         old_version = sql("SELECT extversion FROM pg_extension WHERE extname = 'kafgres'")
         assert old_version == args.old, f"the old image installed {old_version}"
         seed(args.engine)
+        seed_cdc()
         before = snapshot(args.engine)
         old_epoch = epoch()
         print(f"   {sum(len(r) for r in before['records'].values())} records, "
@@ -230,6 +260,9 @@ def main():
         start("kafgres-postgres:upgrade-new")
         assert sql("SELECT extversion FROM pg_extension WHERE extname = 'kafgres'") == args.old
         compare(before, snapshot(args.engine), "new binary, old extension")
+        capture(2)
+        assert sql("SELECT owner IS NULL FROM kafgres_cdc_mappings") == "t"
+        assert "CDC mapping \"up-map\" has no owner" in logs(), "the log does not name the mapping"
         assert epoch() > old_epoch, "the restart on the new build took no new leader epoch"
         kcat("-t", "up-plain", "-P", "-K:", "-X", "enable.idempotence=true",
              stdin="k1:after-upgrade\n")
@@ -249,8 +282,10 @@ def main():
         assert sql("SELECT count(*) FROM kafgres_follower_lag()") == "0"
         assert sql("SELECT has_function_privilege('public', 'kafgres_slot_ready(int)', "
                    "'EXECUTE')") == "f", "the update left kafgres_slot_ready() public"
-        assert sql("SELECT kafgres_slot_ready(0)") == "slot not ready"
+        assert sql("SELECT kafgres_slot_ready(0)") == "slot ready"
+        capture(3)
         restart()
+        capture(4)
         after = snapshot(args.engine)
         for topic in ("up-plain", "up-sql"):
             if topic in before["records"]:
