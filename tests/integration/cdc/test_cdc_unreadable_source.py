@@ -1,5 +1,5 @@
 """A CDC source that its mapping's owner can no longer read, or that no longer has its name,
-holds up nobody else and loses no change captured before."""
+does not stop other mappings, and changes captured before that are still delivered."""
 
 import time
 
@@ -91,7 +91,7 @@ def test_a_refused_snapshot_stops_only_its_own_mapping(on_error):
     if on_error == "skip":
         assert state() == "failed"
         assert "snapshot abandoned: permission denied" in errors()
-        # Nothing pins the WAL.
+        # The slot advances, so WAL is not retained.
         lag = ("SELECT confirmed_flush_lsn >= '{}'::pg_lsn FROM pg_replication_slots "
                "WHERE slot_name = 'kafgres_cdc'").format(must("SELECT pg_current_wal_lsn()"))
         must("INSERT INTO public.unr_other VALUES (2, 'more')")

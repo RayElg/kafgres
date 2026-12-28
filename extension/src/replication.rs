@@ -511,9 +511,9 @@ impl Follower {
                 Ok(local) => {
                     unreconciled.push((*id, name.clone(), *part, *end, local.unwrap_or(*epoch)))
                 }
-                // Not the replicated epoch instead: the leader would answer for its own tail,
-                // and records it never had would be kept and fetched past (I5). Not followed
-                // until it can be read; the other partitions are.
+                // Do not fall back to the replicated epoch: the leader would answer for its own
+                // tail, and records it never had would be kept here (I5). This partition is not
+                // followed until its tail can be read; the others still are.
                 Err(e) => {
                     if self.unreadable.insert((*id, *part)) {
                         log!(

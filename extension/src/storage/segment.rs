@@ -853,7 +853,7 @@ fn ensure_partition_dir(topic: TopicId, partition: i32) -> StoreResult<bool> {
 }
 
 /// The oid of the other database of this cluster a partition's files are marked with. A mark
-/// from another cluster was carried here by pg_upgrade or a restore, and is nobody's.
+/// from another cluster was carried here by pg_upgrade or a restore, and is ignored.
 fn marked_for_another(topic: TopicId, partition: i32) -> StoreResult<Option<i64>> {
     let owner = marked_owner(&data_path(&partition_dir(topic, partition)))?;
     let system = unsafe { pg_sys::GetSystemIdentifier() }.to_string();

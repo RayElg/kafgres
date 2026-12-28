@@ -145,7 +145,7 @@ advancing, or holding the slot under `'stall'`) until a superuser reassigns `own
 `UPDATE kafgres_cdc_mappings SET owner = '<role>' WHERE mapping_name = '<name>';` or removes
 the mapping.
 
-Until then only a superuser can redefine, remove or snapshot it. Creating the CDC
+Until it is reassigned, only a superuser can redefine, remove or snapshot the mapping. Creating the CDC
 slot still requires a superuser or a role with the `REPLICATION` attribute. A role without
 that still saves its mapping, with a warning, and the CDC worker creates the slot (see
 [CDC mappings](#cdc-mappings)). Use `ALTER ROLE ... REPLICATION` for a role that should
@@ -341,7 +341,7 @@ Per mapping, `on_error` decides what happens when rendering fails:
 
 - `'skip'` (default) writes the change to `kafgres_cdc_errors` and continues.
   Changes captured before their table was renamed or dropped still render;
-  a dropped table's grants are gone with it, so a revoke just before the drop no longer applies.
+  dropping a table also drops its grants, so a revoke just before the drop no longer applies.
 - `'stall'` holds the slot just before the failed change's transaction, so nothing is
   lost and the changes replay once the mapping is fixed. Stalling pins WAL, and pinned
   WAL fills the disk, so it is the choice for pipelines where every event matters, not

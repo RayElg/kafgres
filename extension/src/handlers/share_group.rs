@@ -1154,7 +1154,7 @@ fn acquire_and_read(
         .map_err(|e| HandlerError::Internal(e.to_string()))?;
     let mut from = start_offset(group, topic, partition)?;
     // If retention or DeleteRecords moved log_start past the share group's start offset,
-    // advance the share group to log_start instead of failing forever on OffsetOutOfRange.
+    // advance the share group to log_start so its fetches do not keep failing with OffsetOutOfRange.
     if from < log_start {
         from = log_start;
         Spi::run_with_args(

@@ -306,7 +306,7 @@ pub fn handle_add_partitions(
         begin_or_continue(admitted, &txn_id).map_err(|e| HandlerError::Internal(e.to_string()))?;
         for (i, (topic, (id, _))) in topics.iter().zip(&found).enumerate() {
             let Some(topic_id) = id else { continue };
-            // A row naming a nonexistent partition is one no marker append can reach.
+            // Only partitions that exist: a marker cannot be appended to any other.
             for partition in topic.partitions.iter().filter(|&&p| !unknown(i, p)) {
                 add_partition(producer_id, *topic_id, *partition)
                     .map_err(|e| HandlerError::Internal(e.to_string()))?;
@@ -648,8 +648,8 @@ pub enum Finish {
     NotOpen { last: Option<bool> },
     /// Ended with the outcome an operator had already forced; the caller must not be told
     Overridden,
-    /// Nothing written, nothing decided: a partition of it is offline (`storage::fence`),
-    /// and a marker cannot land there. The transaction stays open; Kafka answers
+    /// Nothing was written and no outcome was recorded, because one of its partitions is
+    /// offline (`storage::fence`) and cannot take a marker. The transaction stays open; Kafka answers
     /// CONCURRENT_TRANSACTIONS while a transaction's markers cannot all be written.
     Pending,
 }
@@ -714,8 +714,8 @@ fn finish_transaction(
     })
     .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
-    // Before any marker: ending on some partitions would fix an outcome the transaction
-    // cannot yet reach on all, and every request that touches it would have to honour that.
+    // Checked before any marker is written: a marker on some partitions would settle the
+    // outcome while the others cannot record it yet.
     // Until the partition is back the transaction holds the LSO of its other partitions too.
     if partitions.iter().any(|&(t, p, _)| crate::storage::fence::is_fenced(t, p)) {
         return Ok(Finish::Pending);
@@ -1313,8 +1313,8 @@ pub fn reconcile_transactions(
     )
     .map_err(|e| HandlerError::Internal(e.to_string()))?;
 
-    // Read-only, and the step most likely to fail (a damaged segment): before any append, so
-    // a failure leaves nothing on disk for the rollback to strand.
+    // Done before any append because it is the step most likely to fail (a damaged segment),
+    // and a rollback does not remove appended markers.
     rebuild_abort_index_from_tail(store, topic_id, partition, end)?;
 
     // Re-append missing ABORT markers for rows whose data survived but marker was lost.
@@ -1416,9 +1416,10 @@ fn rebuild_abort_index_from_tail(
     let mut at = scan_from;
     let mut first_seen: HashMap<i64, i64> = HashMap::new();
     // ABORT markers with data before them, by producer: (first offset, marker offset, epoch),
-    // held until what follows. One whose own Postgres transaction rolled back stays in the file,
-    // and its transaction may go on to write more and commit; or what follows is a later
-    // transaction's. Only the catalog tells them apart.
+    // held until the producer's next batch is seen. If the Postgres transaction that wrote a
+    // marker rolled back, the marker stays in the file and the Kafka transaction may write more
+    // and commit. Otherwise the next batch belongs to a later transaction. Only the catalog
+    // tells the two cases apart.
     let mut aborts: HashMap<i64, (i64, i64, i16)> = HashMap::new();
     while at < end {
         let slice = store

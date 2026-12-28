@@ -1774,8 +1774,8 @@ fn render_and_produce(
         return Err(e.to_string());
     }
 
-    // Before any append: past the first, a failure dead-letters the batch and duplicates on
-    // replay. The lane holds here until the partition is served again.
+    // Checked before the first append: a failure after it would dead-letter the batch and
+    // duplicate records on replay. The mapping waits here until the partition is served again.
     for (key, _) in &rendered {
         let p = partition_for(&target, key.as_deref());
         crate::storage::fence::check(target.topic_id, p)
@@ -2252,7 +2252,7 @@ fn snapshot_page(
 enum Step {
     More,
     Done,
-    /// The mapping skips errors, and its snapshot cannot be read; why.
+    /// The mapping skips errors and its snapshot cannot be read; holds the reason.
     Abandoned(String),
 }
 

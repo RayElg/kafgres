@@ -1,6 +1,6 @@
-"""A sealed segment that lost its tail is reported, never read as a shorter log, and an
-index entry pointing at the wrong batch costs a scan rather than skipped records. A damaged
-segment fails its own partition's reads, not the node."""
+"""Reading a sealed segment that lost its tail is an error. An index entry pointing at the
+wrong batch makes the read scan the segment and skips no records. A damaged segment fails
+reads of its own partition only."""
 
 import socket
 import struct
@@ -88,7 +88,7 @@ def first_sealed(topic):
 @pytest.mark.parametrize("past_boundary", [0, 30])
 def test_a_sealed_segment_cut_short_is_an_error(topic, past_boundary):
     """Cut on a batch boundary, or a few bytes past one: either way a read reaches the end
-    of the segment early and must say so rather than carry on in the next one."""
+    of the segment early and must fail rather than continue in the next one."""
     stem, entries = first_sealed(topic)
     _, pos = entries[-1]
     sh(f"truncate -s {pos + past_boundary} {stem}.log")
@@ -108,9 +108,9 @@ def test_good_batches_before_a_damaged_one_are_served(topic):
         sql(f"SELECT count(*) FROM kafgres_read('{topic}', 0, {good})")
 
 
-def test_a_misaligned_index_does_not_condemn_a_healthy_segment(topic):
+def test_a_misaligned_index_does_not_fail_reads_of_an_intact_segment(topic):
     """A partial index write left one byte after the first entry, and whole entries after
-    them: the log itself has lost nothing."""
+    them. The log itself is intact."""
     stem, _ = first_sealed(topic)
     sh(f"cp {stem}.index /tmp/ix && head -c 8 /tmp/ix > {stem}.index && "
        f"printf 'a' >> {stem}.index && tail -c +9 /tmp/ix >> {stem}.index && rm /tmp/ix")

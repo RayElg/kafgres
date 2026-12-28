@@ -230,7 +230,7 @@ from, so a reset moves where the next acquire begins.
   served meanwhile, except that a transaction which includes the offline partition
   cannot end: `EndTxn` and `InitProducerId` answer `CONCURRENT_TRANSACTIONS` until the
   partition is back, and the transaction's other partitions hold their last stable offset
-  until then. Kafka writes each partition's marker separately, so there they move on.
+  until then. Kafka writes each partition's marker separately, so Kafka does not hold the others.
   Compaction skips the partition, and CDC mappings writing to it wait without
   dead-lettering. Kafka has no equivalent check; it takes a whole log directory offline
   on an I/O error.

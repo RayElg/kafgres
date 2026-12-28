@@ -95,7 +95,7 @@ def test_a_documented_role_creates_the_slot_beside_anothers_mapping():
 
 
 def test_create_slot_writes_the_real_table_whatever_the_callers_search_path():
-    """It writes as a superuser, so a caller's table must not be able to stand in."""
+    """It writes as a superuser, so it must not resolve to a table of the caller's."""
     must(add("theirs"))
     must("SELECT kafgres_cdc_drop_slot()")
     must("CREATE SCHEMA own_s AUTHORIZATION cdc_alice")
@@ -140,7 +140,7 @@ def test_a_superuser_edit_keeps_the_owner_and_is_checked_as_that_owner():
     out = psql(add("m", "(SELECT s FROM public.own_secret LIMIT 1)"))
     assert out.returncode != 0 and "permission denied" in out.stderr, out.stderr
 
-    # One with no owner has nobody to keep.
+    # A mapping with no owner gets the superuser who redefines it.
     must("UPDATE kafgres_cdc_mappings SET owner = NULL WHERE mapping_name = 'm'")
     must(add("m"))
     assert owner_of("m") == "postgres"

@@ -151,7 +151,7 @@ def test_a_topic_in_another_database_cannot_take_over_a_log():
         restart_in("postgres")
         # The same with the broker in the right database: these are plain SQL sessions.
         refused()
-        # A directory with no mark may be anyone's.
+        # A directory with no mark may belong to any database.
         assert sh(f"rm {ROOT}/{tid}/0/.database").returncode == 0
         refused()
         # The next id is free, and dropping that topic leaves the real one alone.

@@ -215,7 +215,7 @@ pub fn handle(
     }
 }
 
-/// The answer to a request nothing of which was appended, for one reason.
+/// The response when the whole request is refused: every partition gets `code`.
 fn refused_whole(req: &ProduceRequest, code: ErrorCode) -> ProduceOutcome {
     let responses = req
         .topic_data
